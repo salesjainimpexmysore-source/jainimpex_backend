@@ -1,0 +1,28 @@
+# Node modules
+node_modules/
+
+# Environment variables (contains secrets)
+.env
+.env.*
+!.env.example
+
+# Logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Optional: VS Code settings
+.vscode/
+
+# Optional: build output (if any)
+dist/
+build/
+
+# Firebase service account key (never commit this)
+*firebase-adminsdk*.json
+firebase-service-account.json
