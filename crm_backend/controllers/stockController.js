@@ -39,16 +39,19 @@ const getStockRequestIdempotencyKey = (req) => {
   return value;
 };
 
+const FINALIZED_GRN_STATUSES = ['Received', 'Partially Received', 'Completed'];
+
 // Helper function to calculate damaged quantity from GRN data
 // Damaged quantity is part of received quantity but never enters usable stock
 // It's stored in GRN for record-keeping and display purposes only
 const calculateDamagedQuantity = async (dbConnection, productId, warehouseId) => {
   try {
     const { GRN } = getModels(dbConnection);
-    // Get damaged quantity from GRN records
+    // Get damaged quantity only from inspected/finalized GRN records
     const grns = await GRN.find({
       'items.productId': productId,
-      warehouseId: new mongoose.Types.ObjectId(warehouseId) // Convert string to ObjectId
+      warehouseId: new mongoose.Types.ObjectId(warehouseId),
+      status: { $in: FINALIZED_GRN_STATUSES }
     }).lean();
 
     let damagedQty = 0;
@@ -73,10 +76,11 @@ const calculateDamagedQuantity = async (dbConnection, productId, warehouseId) =>
 const calculateGRNAvailableQuantity = async (dbConnection, productId, warehouseId) => {
   try {
     const { GRN, SalesOrder } = getModels(dbConnection);
-    // Step 1: Get total GRN IN quantity (accepted quantity from all GRNs)
+    // Step 1: Get total GRN IN quantity (accepted quantity from finalized GRNs)
     const grns = await GRN.find({
       'items.productId': productId,
-      warehouseId: new mongoose.Types.ObjectId(warehouseId)
+      warehouseId: new mongoose.Types.ObjectId(warehouseId),
+      status: { $in: FINALIZED_GRN_STATUSES }
     }).lean();
 
     let grnInQty = 0;
@@ -226,9 +230,13 @@ export const getStock = async (req, res) => {
       });
     }
 
-    const pageNum = parseInt(page);
-    const limitNum = parseInt(limit);
+    const pageNum = Math.max(parseInt(page, 10) || 1, 1);
+    const limitNum = Math.min(Math.max(parseInt(limit, 10) || 10, 1), 500);
     const skip = (pageNum - 1) * limitNum;
+    const isLowStockOnly = lowStockOnly === true || lowStockOnly === 'true';
+    const warehouseFilterId = warehouseId && mongoose.isValidObjectId(warehouseId)
+      ? String(warehouseId)
+      : null;
 
     // Build product query with search and hierarchical filters
     const productQuery = {};
@@ -266,39 +274,32 @@ export const getStock = async (req, res) => {
       productQuery.subcategory2 = level2Id;
     }
 
-    // Get total count for pagination
-    const totalProducts = await Product.countDocuments(productQuery);
-
-    // Efficient global aggregate: sum IN and OUT movements across ALL matching products
-    // to get dashboard totals that cover all pages, not just the current one.
-    // We also count low-stock products using their minStockLevel.
     const allMatchingProductIds = await Product.distinct('_id', productQuery);
+    const warehouseObjectId = warehouseFilterId
+      ? new mongoose.Types.ObjectId(warehouseFilterId)
+      : null;
 
-    const [movementAgg, damageAgg] = await Promise.all([
+    const movementMatch = { productId: { $in: allMatchingProductIds } };
+    if (warehouseObjectId) movementMatch.warehouseId = warehouseObjectId;
+
+    const grnDamageMatch = {
+      'items.productId': { $in: allMatchingProductIds },
+      status: { $in: FINALIZED_GRN_STATUSES }
+    };
+    if (warehouseObjectId) grnDamageMatch.warehouseId = warehouseObjectId;
+
+    const [movementAgg, perPairAgg, damageAgg] = await Promise.all([
       allMatchingProductIds.length > 0
         ? StockMovement.aggregate([
-            { $match: { productId: { $in: allMatchingProductIds } } },
+            { $match: movementMatch },
             {
               $group: {
                 _id: '$productId',
                 inQty:      { $sum: { $cond: [{ $eq: ['$type', 'IN']  }, '$quantity', 0] } },
                 outQty:     { $sum: { $cond: [{ $eq: ['$type', 'OUT'] }, '$quantity', 0] } },
-                damagedQty: {
-                  $sum: {
-                    $cond: [
-                      { $and: [
-                        { $eq: ['$type', 'OUT'] },
-                        { $regexMatch: { input: { $ifNull: ['$remarks', ''] }, regex: /damage/i } }
-                      ]},
-                      '$quantity',
-                      0
-                    ]
-                  }
-                },
               },
             },
             {
-              // Join with Product to get minStockLevel for low-stock detection
               $lookup: {
                 from: 'products',
                 localField: '_id',
@@ -315,8 +316,7 @@ export const getStock = async (req, res) => {
             {
               $group: {
                 _id: null,
-                totalQuantity:   { $sum: { $subtract: ['$inQty', '$outQty'] } },
-                damagedQuantity: { $sum: '$damagedQty' },
+                totalQuantity: { $sum: { $subtract: ['$inQty', '$outQty'] } },
                 lowStockItems: {
                   $sum: {
                     $cond: [
@@ -335,10 +335,28 @@ export const getStock = async (req, res) => {
             },
           ])
         : Promise.resolve([]),
-      // Fallback damaged count directly from GRN damage records
+      (allMatchingProductIds.length > 0 && (isLowStockOnly || warehouseObjectId))
+        ? StockMovement.aggregate([
+            { $match: movementMatch },
+            {
+              $group: {
+                _id: { productId: '$productId', warehouseId: '$warehouseId' },
+                netStock: {
+                  $sum: {
+                    $cond: [
+                      { $eq: ['$type', 'IN'] },
+                      '$quantity',
+                      { $multiply: ['$quantity', -1] }
+                    ]
+                  }
+                }
+              }
+            }
+          ])
+        : Promise.resolve([]),
       allMatchingProductIds.length > 0
         ? req.dbConnection.collection('grns').aggregate([
-            { $match: { 'items.productId': { $in: allMatchingProductIds } } },
+            { $match: grnDamageMatch },
             { $unwind: '$items' },
             { $match: { 'items.productId': { $in: allMatchingProductIds } } },
             {
@@ -353,242 +371,179 @@ export const getStock = async (req, res) => {
 
     const globalTotalQuantity   = movementAgg[0]?.totalQuantity   ?? 0;
     const globalLowStockItems   = movementAgg[0]?.lowStockItems   ?? 0;
-    // Use GRN-based damage as the authoritative source (matches per-row calculation)
     const globalDamagedQuantity = damageAgg[0]?.damagedQuantity   ?? 0;
 
+    // When filtering by warehouseId or lowStockOnly, filter matching product IDs
+    // BEFORE applying skip/limit so pagination counts and pages stay accurate.
+    let paginatedProductQuery = productQuery;
+    let totalProducts = allMatchingProductIds.length;
+
+    if (isLowStockOnly) {
+      const pairStocksByProduct = new Map();
+      for (const row of perPairAgg) {
+        const pid = String(row._id.productId);
+        if (!pairStocksByProduct.has(pid)) pairStocksByProduct.set(pid, []);
+        pairStocksByProduct.get(pid).push(Number(row.netStock || 0));
+      }
+      const allProductsMeta = await Product.find(productQuery)
+        .select('_id minStockLevel')
+        .lean();
+      const lowIds = allProductsMeta
+        .filter((p) => {
+          const minLvl = Number(p.minStockLevel || 0);
+          if (minLvl <= 0) return false;
+          const stocks = pairStocksByProduct.get(String(p._id));
+          if (!stocks || stocks.length === 0) return true; // 0 <= minLvl
+          return stocks.some((s) => s <= minLvl);
+        })
+        .map((p) => p._id);
+      totalProducts = lowIds.length;
+      paginatedProductQuery = { _id: { $in: lowIds } };
+    }
+
     // Get paginated products
-    const products = await Product.find(productQuery)
+    const products = await Product.find(paginatedProductQuery)
       .skip(skip)
       .limit(limitNum)
-      .lean(); // Use lean() for better performance
+      .lean();
 
     // Process products in parallel for better performance
     const stockPromises = products.map(async (product) => {
-      // Get all warehouses that have this product (from GRNs OR stock movements)
-      const grnQuery = { 'items.productId': product._id };
+      // Get all warehouses that have finalized GRNs OR stock movements
+      const grnQuery = {
+        'items.productId': product._id,
+        status: { $in: FINALIZED_GRN_STATUSES }
+      };
       const grns = await GRN.find(grnQuery)
         .populate('warehouseId', 'name address')
         .populate('supplierId', 'name');
 
-      // ALSO get warehouses that have stock movements for this product (including manual adjustments)
-      const stockMovements = await StockMovement.find({ productId: product._id })
-        .lean();
+      const stockMovements = await StockMovement.find({ productId: product._id }).lean();
 
-      // Group by warehouse
       const warehouseStock = {};
 
-      // First, process GRNs (existing logic)
       grns.forEach(grn => {
-        if (!grn.warehouseId) {
-          return;
-        }
-        
-        const warehouseId = grn.warehouseId._id.toString();
+        if (!grn.warehouseId) return;
+        const whId = grn.warehouseId._id.toString();
         const warehouseName = grn.warehouseId.name;
-        
-        if (!warehouseStock[warehouseId]) {
-          warehouseStock[warehouseId] = {
-            warehouseId: warehouseId,
-            warehouseName: warehouseName,
+
+        if (!warehouseStock[whId]) {
+          warehouseStock[whId] = {
+            warehouseId: whId,
+            warehouseName,
             totalQty: 0,
             damagedQty: 0,
             suppliers: new Set(),
+            supplierId: grn.supplierId?._id || null,
             weightedPriceSum: 0,
             weightedGSTSum: 0,
             totalAcceptedQty: 0,
             totalBillQty: 0,
-            totalValue: 0,
+            openingQty: 0,
             hasGRN: true,
             hasMovements: false
           };
         }
-        
-        // Check if items exist and are valid
-        if (!grn.items || !Array.isArray(grn.items) || grn.items.length === 0) {
-          return;
-        }
-        
-        grn.items.forEach((item, index) => {
-          // Handle both populated and non-populated productId
+
+        if (!grn.items || !Array.isArray(grn.items) || grn.items.length === 0) return;
+
+        grn.items.forEach((item) => {
           const itemProductId = item.productId?._id ? item.productId._id.toString() : item.productId.toString();
-          const targetProductId = product._id.toString();
-          
-          if (itemProductId === targetProductId) {
-            warehouseStock[warehouseId].totalQty += item.acceptedQuantity || 0;
-            // REMOVED: warehouseStock[warehouseId].damagedQty += item.damageQuantity || 0;
-            // Damaged quantity will be calculated from stock movements (source of truth)
-            warehouseStock[warehouseId].totalAcceptedQty += item.acceptedQuantity || 0;
-            warehouseStock[warehouseId].totalBillQty += item.companyBillQuantity || item.acceptedQuantity || 0;
-            
+          if (itemProductId === product._id.toString()) {
+            warehouseStock[whId].totalQty += item.acceptedQuantity || 0;
+            warehouseStock[whId].totalAcceptedQty += item.acceptedQuantity || 0;
+            warehouseStock[whId].totalBillQty += item.companyBillQuantity || item.acceptedQuantity || 0;
+
             if (grn.supplierId) {
-              warehouseStock[warehouseId].suppliers.add(grn.supplierId.name);
+              warehouseStock[whId].suppliers.add(grn.supplierId.name);
+              if (!warehouseStock[whId].supplierId) {
+                warehouseStock[whId].supplierId = grn.supplierId._id;
+              }
             }
-            
-            // Calculate weighted averages using supplier cost if available
+
             const costPerUnit = item.supplierCostPerUnit || item.unitPrice || 0;
             const billQty = item.companyBillQuantity || item.acceptedQuantity || 0;
-            const receivedQty = item.receivedQuantity || item.acceptedQuantity || 0;
-            // For avg price calculation: use billQty (what supplier charged for)
-            warehouseStock[warehouseId].weightedPriceSum += billQty * costPerUnit;
-            // For total stock value: use receivedQty (what actually came)
-            warehouseStock[warehouseId].totalValue += receivedQty * costPerUnit;
-            
-            // Calculate weighted GST average
-            const itemGSTValue = (item.acceptedQuantity || 0) * (item.gst || 0);
-            warehouseStock[warehouseId].weightedGSTSum += itemGSTValue;
+            warehouseStock[whId].weightedPriceSum += billQty * costPerUnit;
+            warehouseStock[whId].weightedGSTSum += (item.acceptedQuantity || 0) * (item.gst || 0);
           }
         });
       });
 
-      // Second, process stock movements to find warehouses with manual adjustments or other movements
       const warehouseMovements = {};
       stockMovements.forEach(movement => {
         if (!movement.warehouseId) return;
-        
-        const warehouseId = movement.warehouseId.toString();
-        
-        if (!warehouseMovements[warehouseId]) {
-          warehouseMovements[warehouseId] = {
-            warehouseId: warehouseId,
-            warehouseName: 'Unknown Warehouse', // Will be updated later
+        const whId = movement.warehouseId.toString();
+        if (!warehouseMovements[whId]) {
+          warehouseMovements[whId] = {
+            warehouseId: whId,
+            warehouseName: 'Unknown Warehouse',
             movements: []
           };
         }
-        warehouseMovements[warehouseId].movements.push(movement);
+        warehouseMovements[whId].movements.push(movement);
       });
 
-      // Get warehouse names for movement-only warehouses
       const movementWarehouseIds = Object.keys(warehouseMovements);
       if (movementWarehouseIds.length > 0) {
-        const warehouses = await Warehouse.find({ 
-          _id: { $in: movementWarehouseIds } 
+        const warehouses = await Warehouse.find({
+          _id: { $in: movementWarehouseIds }
         }).select('_id name').lean();
-        
+
         warehouses.forEach(warehouse => {
-          const warehouseId = warehouse._id.toString();
-          if (warehouseMovements[warehouseId]) {
-            warehouseMovements[warehouseId].warehouseName = warehouse.name;
+          const whId = warehouse._id.toString();
+          if (warehouseMovements[whId]) {
+            warehouseMovements[whId].warehouseName = warehouse.name;
           }
         });
       }
 
-      // Add warehouses that have movements but no GRNs
-      Object.keys(warehouseMovements).forEach(warehouseId => {
-        if (!warehouseStock[warehouseId]) {
-          const warehouseMovement = warehouseMovements[warehouseId];
-          warehouseStock[warehouseId] = {
-            warehouseId: warehouseId,
+      Object.keys(warehouseMovements).forEach(whId => {
+        if (!warehouseStock[whId]) {
+          const warehouseMovement = warehouseMovements[whId];
+          warehouseStock[whId] = {
+            warehouseId: whId,
             warehouseName: warehouseMovement.warehouseName,
             totalQty: 0,
             damagedQty: 0,
             suppliers: new Set(),
-            weightedPriceSum: 0,
-            weightedGSTSum: 0,
-            totalAcceptedQty: 0,
-            totalValue: 0,
-            hasGRN: false,
-            hasMovements: true
-          };
-        } else {
-          warehouseStock[warehouseId].hasMovements = true;
-        }
-      });
-
-      grns.forEach(grn => {
-        if (!grn.warehouseId) {
-          return;
-        }
-        
-        const warehouseId = grn.warehouseId._id.toString();
-        const warehouseName = grn.warehouseId.name;
-        
-        // Skip if this warehouse was already processed in the first loop
-        if (warehouseStock[warehouseId] && warehouseStock[warehouseId].hasGRN) {
-          return;
-        }
-        
-        if (!warehouseStock[warehouseId]) {
-          warehouseStock[warehouseId] = {
-            warehouseId: warehouseId,
-            warehouseName: warehouseName,
-            totalQty: 0,
-            damagedQty: 0,
-            suppliers: new Set(),
+            supplierId: null,
             weightedPriceSum: 0,
             weightedGSTSum: 0,
             totalAcceptedQty: 0,
             totalBillQty: 0,
-            totalValue: 0
+            openingQty: 0,
+            hasGRN: false,
+            hasMovements: true
           };
+        } else {
+          warehouseStock[whId].hasMovements = true;
         }
-        
-        // Check if items exist and are valid
-        if (!grn.items || !Array.isArray(grn.items) || grn.items.length === 0) {
-          return;
-        }
-        
-        grn.items.forEach((item, index) => {
-          // Handle both populated and non-populated productId
-          const itemProductId = item.productId?._id ? item.productId._id.toString() : item.productId.toString();
-          const targetProductId = product._id.toString();
-          
-          if (itemProductId === targetProductId) {
-            warehouseStock[warehouseId].totalQty += item.acceptedQuantity || 0;
-            // REMOVED: warehouseStock[warehouseId].damagedQty += item.damageQuantity || 0;
-            // Damaged quantity will be calculated from stock movements (source of truth)
-            warehouseStock[warehouseId].totalAcceptedQty += item.acceptedQuantity || 0;
-            warehouseStock[warehouseId].totalBillQty += item.companyBillQuantity || item.acceptedQuantity || 0;
-            
-            if (grn.supplierId) {
-              warehouseStock[warehouseId].suppliers.add(grn.supplierId.name);
-            }
-            
-            // Calculate weighted averages using supplier cost if available (full bill qty)
-            const costPerUnit = item.supplierCostPerUnit || item.unitPrice || 0;
-            const billQty = item.companyBillQuantity || item.acceptedQuantity || 0;
-            const itemValue = billQty * costPerUnit;
-            warehouseStock[warehouseId].totalValue += itemValue;
-            warehouseStock[warehouseId].weightedPriceSum += itemValue;
-            
-            // Calculate weighted GST average
-            const itemGSTValue = (item.acceptedQuantity || 0) * (item.gst || 0);
-            warehouseStock[warehouseId].weightedGSTSum += itemGSTValue;
-          }
-        });
       });
 
-      // Fold opening stock into the weighted-average cost (Tally treats the
-      // opening balance as the first inward). Only OPENING movements carrying a
-      // cost rate contribute; this matches buildWeightedAvgCost in the balance sheet.
+      // Fold opening stock into the weighted-average cost
       stockMovements.forEach(movement => {
         if (movement.referenceType !== 'OPENING') return;
         if (movement.rate == null) return;
         if (!movement.warehouseId) return;
         const whId = movement.warehouseId.toString();
-        if (!warehouseStock[whId]) return; // entry created during movement processing
+        if (!warehouseStock[whId]) return;
         const qty = movement.quantity || 0;
         warehouseStock[whId].totalAcceptedQty += qty;
+        warehouseStock[whId].openingQty += qty;
         warehouseStock[whId].weightedPriceSum += qty * (movement.rate || 0);
-        warehouseStock[whId].totalValue += qty * (movement.rate || 0);
-        // Keep the weighted GST average consistent (use the product's GST rate)
         warehouseStock[whId].weightedGSTSum += qty * (product.gst || 0);
       });
 
-      // Now get current stock levels from stock movements for each warehouse
-      for (const warehouseId of Object.keys(warehouseStock)) {
+      for (const whId of Object.keys(warehouseStock)) {
         try {
-          const currentStock = await StockMovementService.getCurrentStock(product._id, warehouseId, req.dbConnection);
-          
-          // OPTIMIZED: Calculate blocked stock using aggregation
-          // Only count movements with "Stock Blocked" and "Stock Unblocked" remarks
-          // Only count movements with "Stock Blocked" and "Stock Unblocked" remarks
+          const currentStock = await StockMovementService.getCurrentStock(product._id, whId, req.dbConnection);
           const blockedResult = await StockMovement.aggregate([
             {
               $match: {
                 productId: product._id,
-                warehouseId: new mongoose.Types.ObjectId(warehouseId), // Convert string to ObjectId
+                warehouseId: new mongoose.Types.ObjectId(whId),
                 referenceType: 'SALE',
-                remarks: { $regex: /Stock (Blocked|Unblocked)/ } // Only count block/unblock movements
+                remarks: { $regex: /Stock (Blocked|Unblocked)/ }
               }
             },
             {
@@ -598,131 +553,88 @@ export const getStock = async (req, res) => {
               }
             }
           ]);
-          
+
           let blockedQty = 0;
           blockedResult.forEach(result => {
-            if (result._id === 'OUT') {
-              blockedQty += result.totalQuantity; // Stock Blocked movements
-            } else if (result._id === 'IN') {
-              blockedQty -= result.totalQuantity; // Stock Unblocked movements
-            }
+            if (result._id === 'OUT') blockedQty += result.totalQuantity;
+            else if (result._id === 'IN') blockedQty -= result.totalQuantity;
           });
-          
-          blockedQty = Math.max(0, blockedQty); // Ensure blocked quantity is not negative
-          
-          // FIXED: Calculate damaged quantity from stock movements (source of truth)
-          const damagedQty = await calculateDamagedQuantity(req.dbConnection, product._id, warehouseId);
-          // NEW: Calculate GRN Available Quantity (GRN IN - Only Delivered OUT)
-          // This shows physical stock from GRN minus only delivered orders
-          const grnAvailableQty = await calculateGRNAvailableQuantity(req.dbConnection, product._id, warehouseId);
-          // Update the warehouse stock with current stock from movements
-          warehouseStock[warehouseId].currentStock = currentStock;
-          warehouseStock[warehouseId].blockedQty = blockedQty;
-          warehouseStock[warehouseId].damagedQty = damagedQty; // Override with correct value from movements
-          warehouseStock[warehouseId].grnAvailableQty = grnAvailableQty; // NEW: GRN-based available quantity
+          blockedQty = Math.max(0, blockedQty);
+
+          const damagedQty = await calculateDamagedQuantity(req.dbConnection, product._id, whId);
+          const grnAvailableQty = await calculateGRNAvailableQuantity(req.dbConnection, product._id, whId);
+          warehouseStock[whId].currentStock = currentStock;
+          warehouseStock[whId].blockedQty = blockedQty;
+          warehouseStock[whId].damagedQty = damagedQty;
+          warehouseStock[whId].grnAvailableQty = grnAvailableQty;
         } catch (error) {
-          console.error(`Error getting current stock for product ${product.productCode} in warehouse ${warehouseId}:`, error);
-          warehouseStock[warehouseId].currentStock = warehouseStock[warehouseId].totalQty;
-          warehouseStock[warehouseId].blockedQty = 0;
-          warehouseStock[warehouseId].grnAvailableQty = 0;
+          console.error(`Error getting current stock for product ${product.productCode} in warehouse ${whId}:`, error);
+          warehouseStock[whId].currentStock = warehouseStock[whId].totalQty;
+          warehouseStock[whId].blockedQty = 0;
+          warehouseStock[whId].grnAvailableQty = 0;
         }
       }
 
-      // Create separate stock entries for each warehouse
       const warehouseEntries = [];
-      
-      // If product has stock in warehouses, create entries for each
-      if (Object.keys(warehouseStock).length > 0) {
+
+      if (Object.keys(warehouseStock).length > 0 && (!warehouseFilterId || warehouseStock[warehouseFilterId])) {
         Object.values(warehouseStock).forEach(warehouse => {
-          // Apply warehouse filter if specified
-          if (warehouseId && warehouse.warehouseId !== warehouseId) {
+          if (warehouseFilterId && warehouse.warehouseId !== warehouseFilterId) {
             return;
           }
 
-          const averageUnitPrice = (warehouse.totalBillQty || warehouse.totalAcceptedQty) > 0 ? warehouse.weightedPriceSum / (warehouse.totalBillQty || warehouse.totalAcceptedQty) : 0;
-          const averageGST = warehouse.totalAcceptedQty > 0 ? warehouse.weightedGSTSum / warehouse.totalAcceptedQty : 0;
-          const blockedQty = warehouse.blockedQty || 0; // Use calculated blocked quantity
-          
-          // FIXED: Use current stock from movements as the actual available quantity
-          // Current stock already accounts for:
-          // 1. Damaged items (they are OUT movements in GRN processing)
-          // 2. Blocked stock (already deducted when order confirmed)
-          // Therefore, currentStock IS the net available stock - no further deductions needed
+          const totalCostQty = (warehouse.totalBillQty || 0) + (warehouse.openingQty || 0);
+          const avgCostDenom = totalCostQty > 0 ? totalCostQty : warehouse.totalAcceptedQty;
+          const averageUnitPrice = avgCostDenom > 0
+            ? warehouse.weightedPriceSum / avgCostDenom
+            : (product.unitPrice || 0);
+          const averageGST = warehouse.totalAcceptedQty > 0
+            ? warehouse.weightedGSTSum / warehouse.totalAcceptedQty
+            : (product.gst || 0);
+          const blockedQty = warehouse.blockedQty || 0;
           const currentStock = warehouse.currentStock !== undefined ? warehouse.currentStock : warehouse.totalQty;
-          const netStock = currentStock; // Net stock = current stock (blocking already applied)
+          const netStock = currentStock;
+          const currentStockValue = netStock > 0 ? netStock * averageUnitPrice : 0;
 
-          // Skip if lowStockOnly is true and stock is not low
-          if (lowStockOnly && (!product.minStockLevel || netStock > product.minStockLevel)) {
+          if (isLowStockOnly && (!product.minStockLevel || netStock > product.minStockLevel)) {
             return;
           }
 
-          const stockEntry = {
+          warehouseEntries.push({
             productId: product._id,
             productCode: product.productCode,
             hsnCode: product.HSNCode,
             itemName: product.itemName,
             description: product.description,
             supplier: Array.from(warehouse.suppliers).join(', '),
-            supplierId: product.supplier,
+            supplierId: warehouse.supplierId || null,
             warehouse: warehouse.warehouseName,
             warehouseId: warehouse.warehouseId,
             basePrice: averageUnitPrice,
             gst: averageGST,
-            totalPrice: warehouse.totalValue,
+            totalPrice: currentStockValue,
             totalQty: currentStock,
             damagedQty: warehouse.damagedQty,
-            blockedQty: blockedQty,
+            blockedQty,
             grnAvailableQty: warehouse.grnAvailableQty || 0,
             netStock,
             minStockLevel: product.minStockLevel
-          };
-          
-          warehouseEntries.push(stockEntry);
+          });
         });
-      } else {
-        // NEW: If product has NO stock in any warehouse, still show it with zero stock
-        // This ensures ALL products from Product Master are visible
-        
-        // If warehouse filter is specified, create entry for that warehouse only
-        // Otherwise, create a single entry showing the product exists but has no stock
-        if (warehouseId) {
-          // Get the specific warehouse details
-          const warehouse = await Warehouse.findById(warehouseId).lean();
-          if (warehouse) {
-            const stockEntry = {
-              productId: product._id,
-              productCode: product.productCode,
-              hsnCode: product.HSNCode,
-              itemName: product.itemName,
-              description: product.description,
-              supplier: '', // No supplier yet
-              supplierId: product.supplier, // Add supplier ID from product
-              warehouse: warehouse.name,
-              warehouseId: warehouse._id.toString(),
-              basePrice: product.basePrice || 0,
-              gst: product.gst || 0,
-              totalPrice: 0,
-              totalQty: 0,
-              damagedQty: 0,
-              blockedQty: 0,
-              netStock: 0,
-              minStockLevel: product.minStockLevel
-            };
-            warehouseEntries.push(stockEntry);
-          }
-        } else {
-          // No warehouse filter - show product with "No Stock" indicator
-          const stockEntry = {
+      } else if (warehouseFilterId) {
+        const warehouse = await Warehouse.findById(warehouseFilterId).lean();
+        if (warehouse && (!isLowStockOnly || (product.minStockLevel && 0 <= product.minStockLevel))) {
+          warehouseEntries.push({
             productId: product._id,
             productCode: product.productCode,
             hsnCode: product.HSNCode,
             itemName: product.itemName,
             description: product.description,
-            supplier: '', // No supplier yet
-            supplierId: product.supplier, // Add supplier ID from product
-            warehouse: 'No Stock',
-            warehouseId: null,
-            basePrice: product.basePrice || 0,
+            supplier: '',
+            supplierId: null,
+            warehouse: warehouse.name,
+            warehouseId: warehouse._id.toString(),
+            basePrice: product.unitPrice || 0,
             gst: product.gst || 0,
             totalPrice: 0,
             totalQty: 0,
@@ -730,11 +642,30 @@ export const getStock = async (req, res) => {
             blockedQty: 0,
             netStock: 0,
             minStockLevel: product.minStockLevel
-          };
-          warehouseEntries.push(stockEntry);
+          });
         }
+      } else if (!isLowStockOnly || (product.minStockLevel && 0 <= product.minStockLevel)) {
+        warehouseEntries.push({
+          productId: product._id,
+          productCode: product.productCode,
+          hsnCode: product.HSNCode,
+          itemName: product.itemName,
+          description: product.description,
+          supplier: '',
+          supplierId: null,
+          warehouse: 'No Stock',
+          warehouseId: null,
+          basePrice: product.unitPrice || 0,
+          gst: product.gst || 0,
+          totalPrice: 0,
+          totalQty: 0,
+          damagedQty: 0,
+          blockedQty: 0,
+          netStock: 0,
+          minStockLevel: product.minStockLevel
+        });
       }
-      
+
       return warehouseEntries;
     });
 
@@ -1416,8 +1347,11 @@ export const debugStockCalculation = async (req, res) => {
       });
     }
 
-    // Get GRNs for this product
-    const grns = await GRN.find({ 'items.productId': productId })
+    // Get finalized GRNs for this product
+    const grns = await GRN.find({
+      'items.productId': productId,
+      status: { $in: FINALIZED_GRN_STATUSES }
+    })
       .populate('warehouseId', 'name')
       .populate('supplierId', 'name')
       .populate('items.productId', 'productCode itemName');
@@ -1501,7 +1435,8 @@ export const debugStockCalculation = async (req, res) => {
     const finalWarehouses = Object.values(warehouseStock).map(warehouse => {
       const averageUnitPrice = (warehouse.totalBillQty || warehouse.totalAcceptedQty) > 0 ? warehouse.weightedPriceSum / (warehouse.totalBillQty || warehouse.totalAcceptedQty) : 0;
       const blockedQty = 0;
-      const netStock = warehouse.totalQty - warehouse.damagedQty - blockedQty;
+      // totalQty already reflects acceptedQuantity (damagedQty is excluded on GRN receipt)
+      const netStock = warehouse.totalQty - blockedQty;
 
       return {
         warehouseId: warehouse.warehouseId,

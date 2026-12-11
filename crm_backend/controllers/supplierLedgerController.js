@@ -80,7 +80,7 @@ export const createSupplierLedgerEntry = async (req, res) => {
         if (debitNoteId) {
           debitNote = await DebitNote.findById(debitNoteId);
           if (debitNote) {
-            debitAmount = debitNote.debitAmount;
+            creditAmount = debitNote.totalAmount || 0;
             debitNoteNumber = debitNote.debitNoteNumber;
           }
         }
@@ -125,7 +125,6 @@ export const createSupplierLedgerEntry = async (req, res) => {
       invoiceValue: invoice ? invoice.totalAmount : 0,
       debitNote: debitNoteId,
       debitNoteNumber,
-      debitAmount: debitNote ? debitNote.debitAmount : 0,
       paymentMade,
       paymentMethod,
       chequeDetails,

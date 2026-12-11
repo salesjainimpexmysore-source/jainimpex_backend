@@ -4,6 +4,7 @@ import { dealerSchema }        from '../../models/Dealer.js';
 import { stockMovementSchema } from '../../models/Stock.js';
 import { grnSchema }           from '../../models/GRN.js';
 import { dealerPricingSchema } from '../../models/DealerPricing.js';
+import { updateSalesOrderStatus } from '../../controllers/salesOrderController.js';
 
 const getModels = (db) => ({
   SalesOrder:    db.models.SalesOrder    || db.model('SalesOrder',    salesOrderSchema),
@@ -169,7 +170,7 @@ export const createOrder = async (req, res) => {
 // @route   PATCH /api/app/orders/:id/cancel
 export const cancelOrder = async (req, res) => {
   try {
-    const { SalesOrder, Dealer, StockMovement } = getModels(req.dbConnection);
+    const { SalesOrder, Dealer } = getModels(req.dbConnection);
 
     const dealer = await Dealer.findOne({ code: req.user.username });
     if (!dealer) return res.status(404).json({ success: false, message: 'Dealer not found' });
@@ -181,26 +182,47 @@ export const cancelOrder = async (req, res) => {
       return res.status(400).json({ success: false, message: `Cannot cancel a ${order.status} order from the app` });
     }
 
-    // Restore stock for products that had a warehouse assigned
-    for (const product of order.products) {
-      if (product.warehouse) {
-        const latest = await StockMovement.findOne({ productId: product.product, warehouseId: product.warehouse }).sort({ date: -1, createdAt: -1 });
-        const newBalance = (latest?.balance || 0) + product.quantity;
-        await StockMovement.create({
-          productId: product.product, warehouseId: product.warehouse,
-          type: 'IN', quantity: product.quantity, balance: newBalance,
-          referenceNo: order.orderNumber, referenceType: 'SALE', date: new Date(),
-          remarks: `Order ${order.orderNumber} - Cancelled (Stock Unblocked)`,
-          createdBy: req.user._id,
-        });
+    // Route through canonical SalesOrder lifecycle so active invoices are checked,
+    // only actual RESERVATION movements (Confirmed orders) are released with leases,
+    // and FIFO allocation queue / scheme achievements stay in sync.
+    let statusCode = 200;
+    let payload = null;
+    const mockRes = {
+      status(code) {
+        statusCode = code;
+        return this;
+      },
+      json(data) {
+        payload = data;
+        return data;
       }
+    };
+
+    const plainUser = typeof req.user?.toObject === 'function' ? req.user.toObject() : (req.user || {});
+    await updateSalesOrderStatus(
+      {
+        dbConnection: req.dbConnection,
+        user: {
+          ...plainUser,
+          _id: plainUser._id || plainUser.userId || order.createdBy
+        },
+        params: { id: order._id.toString() },
+        body: {
+          status: 'Cancelled',
+          remarks: req.body?.remarks?.trim() || 'Cancelled by dealer via mobile app'
+        }
+      },
+      mockRes
+    );
+
+    if (statusCode >= 400 || payload?.success === false) {
+      return res.status(statusCode >= 400 ? statusCode : 400).json(
+        payload || { success: false, message: 'Failed to cancel order' }
+      );
     }
 
-    order.status = 'Cancelled';
-    order.cancelledAt = new Date();
-    await order.save();
-
-    res.json({ success: true, message: 'Order cancelled successfully', order });
+    const updatedOrder = await SalesOrder.findById(order._id);
+    res.json({ success: true, message: 'Order cancelled successfully', order: updatedOrder });
   } catch (error) {
     console.error('cancelOrder error:', error);
     res.status(500).json({ success: false, message: error.message });

@@ -118,7 +118,7 @@ class StockMovementService {
     );
   }
 
-  static async appendMovements(movements, { dbConnection, session, locksAcquired = false } = {}) {
+  static async appendMovements(movements, { dbConnection, session, locksAcquired = false, allowNegative = false } = {}) {
     if (!dbConnection) throw new Error('dbConnection is required to append stock movements');
     if (!session) throw new Error('A MongoDB session is required to append stock movements');
     if (!Array.isArray(movements) || movements.length === 0) return [];
@@ -159,6 +159,14 @@ class StockMovementService {
       const nextBalance = movement.type === 'IN'
         ? currentBalance + quantity
         : currentBalance - quantity;
+      if (movement.type === 'OUT' && nextBalance < 0 && !allowNegative) {
+        const error = new Error(
+          `Insufficient stock for ${key}. Available: ${currentBalance}, Required: ${quantity}`
+        );
+        error.statusCode = 400;
+        error.code = 'INSUFFICIENT_STOCK';
+        throw error;
+      }
       balances.set(key, nextBalance);
       documents.push({ ...movement, balance: nextBalance });
     }
@@ -236,34 +244,77 @@ class StockMovementService {
    * @param {String} grnId - GRN ID
    * @param {Object} dbConnection - Database connection for multi-database support
    */
-  static async deleteStockMovementsForGRN(grnId, dbConnection = null) {
+  static async deleteStockMovementsForGRN(grnId, dbConnection = null, { session = null } = {}) {
+    if (!dbConnection) {
+      throw new Error('dbConnection is required to delete GRN stock movements');
+    }
+    const ownsSession = !session;
+    const activeSession = session || await dbConnection.startSession();
+    let stockLease = null;
+
     try {
-      console.log(`🔍 [STOCK_MOVEMENT_SERVICE] Deleting stock movements for GRN: ${grnId}`);
-      
-      // Get the GRN to find its GRN number
-      const { GRN, StockMovement } = dbConnection ? getModels(dbConnection) : { 
-        GRN: (await import('../models/GRN.js')).default,
-        StockMovement: (await import('../models/Stock.js')).default
-      };
-      const grn = await GRN.findById(grnId);
-      
-      if (!grn) {
-        console.log(`🔍 [STOCK_MOVEMENT_SERVICE] GRN not found: ${grnId}`);
-        return;
+      const { GRN, StockMovement } = getModels(dbConnection);
+      const grn = await GRN.findById(grnId).lean();
+      if (!grn) return 0;
+
+      const movements = await StockMovement.find({
+        referenceNo: grn.grnNo,
+        referenceType: 'GRN'
+      }).lean();
+      if (movements.length === 0) return 0;
+
+      const keys = movements.map((m) => this.stockKey(m.productId, m.warehouseId));
+      if (ownsSession) {
+        stockLease = await this.acquireStockLeases(dbConnection, keys);
+        await activeSession.startTransaction();
       }
-      
-      // Delete all stock movements with this GRN reference
+
+      await this.acquireStockLocks(dbConnection, keys, activeSession);
+
+      // Ensure deleting these IN receipts cannot drive any product/warehouse negative
+      const removedByKey = new Map();
+      for (const m of movements) {
+        const key = this.stockKey(m.productId, m.warehouseId);
+        const delta = m.type === 'IN' ? Number(m.quantity || 0) : -Number(m.quantity || 0);
+        removedByKey.set(key, (removedByKey.get(key) || 0) + delta);
+      }
+
+      for (const [key, removedQty] of removedByKey.entries()) {
+        if (removedQty <= 0) continue;
+        const [productId, warehouseId] = key.split(':');
+        const currentStock = await this.getCurrentStock(productId, warehouseId, dbConnection, activeSession);
+        if (currentStock - removedQty < 0) {
+          const error = new Error(
+            `Cannot remove GRN ${grn.grnNo} stock for ${key}: remaining stock would become ${currentStock - removedQty}`
+          );
+          error.statusCode = 400;
+          error.code = 'INSUFFICIENT_STOCK';
+          throw error;
+        }
+      }
+
       const result = await StockMovement.deleteMany({
         referenceNo: grn.grnNo,
         referenceType: 'GRN'
-      });
-      
-      console.log(`🔍 [STOCK_MOVEMENT_SERVICE] Deleted ${result.deletedCount} stock movements for GRN: ${grn.grnNo}`);
-      
+      }).session(activeSession);
+
+      if (ownsSession) {
+        await activeSession.commitTransaction();
+      }
+      await this.recalculateBalances(dbConnection, ownsSession ? null : activeSession);
       return result.deletedCount;
     } catch (error) {
-      console.error('Error deleting stock movements for GRN:', error);
+      if (ownsSession && activeSession.inTransaction()) {
+        await activeSession.abortTransaction();
+      }
       throw error;
+    } finally {
+      if (stockLease) {
+        await this.releaseStockLeases(dbConnection, stockLease);
+      }
+      if (ownsSession) {
+        activeSession.endSession();
+      }
     }
   }
 
@@ -494,13 +545,13 @@ class StockMovementService {
    * Recalculate balances for all stock movements
    * @param {Object} dbConnection - Database connection for multi-database support
    */
-  static async recalculateBalances(dbConnection = null) {
+  static async recalculateBalances(dbConnection = null, session = null) {
     try {
       const { StockMovement } = dbConnection ? getModels(dbConnection) : { StockMovement: (await import('../models/Stock.js')).default };
       console.log('🔍 [STOCK_MOVEMENT_SERVICE] Starting balance recalculation...');
       
       // Get all unique product-warehouse combinations
-      const combinations = await StockMovement.aggregate([
+      const agg = StockMovement.aggregate([
         {
           $group: {
             _id: {
@@ -510,16 +561,20 @@ class StockMovementService {
           }
         }
       ]);
+      if (session) agg.session(session);
+      const combinations = await agg;
       
       for (const combo of combinations) {
         const productId = combo._id.productId;
         const warehouseId = combo._id.warehouseId;
         
-        // Get all movements for this product-warehouse combination, sorted by date
-        const movements = await StockMovement.find({
+        // Get all movements for this product-warehouse combination, sorted deterministically
+        const query = StockMovement.find({
           productId,
           warehouseId
-        }).sort({ date: 1, createdAt: 1 });
+        }).sort({ date: 1, createdAt: 1, _id: 1 });
+        if (session) query.session(session);
+        const movements = await query;
         
         let runningBalance = 0;
         
@@ -530,11 +585,12 @@ class StockMovementService {
             runningBalance -= movement.quantity;
           }
           
-          // Update the balance
-          await StockMovement.findByIdAndUpdate(movement._id, { balance: runningBalance });
+          await StockMovement.findByIdAndUpdate(
+            movement._id,
+            { balance: runningBalance },
+            session ? { session } : {}
+          );
         }
-        
-        console.log(`🔍 [STOCK_MOVEMENT_SERVICE] Recalculated balances for product ${productId} in warehouse ${warehouseId}: ${movements.length} movements`);
       }
       
       console.log('🔍 [STOCK_MOVEMENT_SERVICE] Balance recalculation completed');
@@ -627,44 +683,42 @@ class StockMovementService {
    * @param {Object} dbConnection - Database connection for multi-database support
    */
   static async migrateExistingGRNData(dbConnection = null) {
+    if (!dbConnection) {
+      throw new Error('dbConnection is required for GRN stock migration');
+    }
     try {
-      const { StockMovement, GRN } = dbConnection ? getModels(dbConnection) : { 
-        StockMovement: (await import('../models/Stock.js')).default,
-        GRN: (await import('../models/GRN.js')).default
-      };
-      console.log('🔍 [STOCK_MOVEMENT_SERVICE] Starting migration of existing GRN data...');
-      
-      // Clear existing stock movements
-      await StockMovement.deleteMany({});
-      console.log('🔍 [STOCK_MOVEMENT_SERVICE] Cleared existing stock movements');
-      
-      // Get all GRNs sorted by date
-      const grns = await GRN.find({})
-        .populate('items.productId')
-        .populate('warehouseId')
-        .populate('createdBy')
-        .sort({ grnDate: 1, createdAt: 1 });
-      
-      console.log(`🔍 [STOCK_MOVEMENT_SERVICE] Found ${grns.length} GRNs to migrate`);
-      
+      const { StockMovement, GRN } = getModels(dbConnection);
+      // Only backfill missing GRN receipt movements for finalized GRNs; never wipe existing sales/adjustments
+      const grns = await GRN.find({
+        status: { $in: ['Received', 'Partially Received', 'Completed'] }
+      }).sort({ grnDate: 1, createdAt: 1 }).lean();
+
+      const existingOpKeys = new Set(
+        (await StockMovement.find({ referenceType: 'GRN', operationKey: { $type: 'string' } })
+          .select('operationKey')
+          .lean()).map((m) => m.operationKey)
+      );
+
       let totalMovements = 0;
-      
       for (const grn of grns) {
-        console.log(`🔍 [STOCK_MOVEMENT_SERVICE] Processing GRN: ${grn.grnNo} (${grn.items.length} items)`);
-        const movements = await this.createStockMovementsFromGRN(grn, true); // Pass migration flag
+        const missingItems = (grn.items || []).filter(
+          (item) => item.acceptedQuantity > 0 && !existingOpKeys.has(`GRN:${grn._id}:RECEIPT:${item._id}`)
+        );
+        if (missingItems.length === 0) continue;
+        const movements = await this.createStockMovementsFromGRN(
+          { ...grn, items: missingItems },
+          true,
+          null,
+          dbConnection
+        );
         totalMovements += movements.length;
-        console.log(`🔍 [STOCK_MOVEMENT_SERVICE] Created ${movements.length} movements for GRN: ${grn.grnNo}`);
       }
-      
-      // Recalculate balances for all movements
-      console.log(`🔍 [STOCK_MOVEMENT_SERVICE] Recalculating balances...`);
-      await this.recalculateBalances();
-      
-      console.log(`🔍 [STOCK_MOVEMENT_SERVICE] Migration completed. Created ${totalMovements} stock movements from ${grns.length} GRNs`);
-      
+
+      await this.recalculateBalances(dbConnection);
+
       return {
         success: true,
-        message: `Successfully migrated ${grns.length} GRNs to ${totalMovements} stock movements`,
+        message: `Backfilled ${totalMovements} missing stock movements across ${grns.length} finalized GRNs`,
         grnsProcessed: grns.length,
         movementsCreated: totalMovements
       };

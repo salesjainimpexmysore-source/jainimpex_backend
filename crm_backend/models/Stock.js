@@ -31,7 +31,7 @@ const stockMovementSchema = new mongoose.Schema({
   },
   referenceType: {
     type: String,
-    enum: ['GRN', 'SALE', 'ADJUSTMENT', 'TRANSFER', 'INVOICE', 'INVOICE_CANCELLATION', 'OPENING'],
+    enum: ['GRN', 'SALE', 'ADJUSTMENT', 'TRANSFER', 'INVOICE', 'INVOICE_CANCELLATION', 'CREDIT_NOTE', 'DEBIT_NOTE', 'OPENING'],
     required: true
   },
   // Deterministic identity for retry-safe online stock operations. Legacy rows
@@ -65,7 +65,8 @@ const stockMovementSchema = new mongoose.Schema({
       'TRANSFER_OUT',
       'TRANSFER_IN',
       'OPENING',
-      'REVERSAL'
+      'REVERSAL',
+      'RETURN'
     ],
     default: null
   },

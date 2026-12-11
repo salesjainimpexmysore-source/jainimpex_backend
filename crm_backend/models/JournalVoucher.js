@@ -27,7 +27,7 @@ const journalVoucherSchema = new mongoose.Schema({
   },
   referenceType: {
     type: String,
-    enum: ['DealerInvoice', 'SupplierInvoice', 'DealerPayment', 'SupplierPayment', 'SalesOrder', 'PurchaseOrder', 'Manual'],
+    enum: ['DealerInvoice', 'SupplierInvoice', 'DealerPayment', 'SupplierPayment', 'SalesOrder', 'PurchaseOrder', 'DebitNote', 'CreditNote', 'Manual'],
     default: 'Manual'
   },
   referenceId: { type: mongoose.Schema.Types.ObjectId },

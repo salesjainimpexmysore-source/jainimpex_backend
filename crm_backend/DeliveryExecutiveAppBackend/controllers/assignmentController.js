@@ -1,5 +1,7 @@
 import Notification from '../models/Notification.js';
 
+import StockMovementService from '../../services/stockMovementService.js';
+
 const de = (req) => req.deModels;
 
 // Get confirmed orders that are not yet assigned (or all if showAssigned is true)
@@ -668,6 +670,7 @@ export const getMyAssignments = async (req, res) => {
 
 // Update assignment status
 export const updateAssignmentStatus = async (req, res) => {
+  let orderLease = null;
   try {
     const { DeliveryAssignment, SalesOrder } = de(req);
     const { assignmentId } = req.params;
@@ -691,6 +694,13 @@ export const updateAssignmentStatus = async (req, res) => {
       });
     }
 
+    if ((status === 'in_transit' || status === 'failed') && assignment.salesOrder && req.dbConnection) {
+      orderLease = await StockMovementService.acquireStockLeases(
+        req.dbConnection,
+        [`SALES_ORDER:${assignment.salesOrder}`]
+      );
+    }
+
     assignment.status = status;
     if (notes) assignment.notes = notes;
     if (location) {
@@ -703,24 +713,15 @@ export const updateAssignmentStatus = async (req, res) => {
 
     if (status === 'in_transit') {
       assignment.deliveryTime = new Date();
-      // Update SalesOrder to "In Transit" so dealer can see delivery is on the way
       await SalesOrder.findByIdAndUpdate(assignment.salesOrder, {
         status: 'In Transit'
       });
-      console.log('✅ Assignment status → in_transit, SalesOrder → In Transit');
     } else if (status === 'delivered') {
       assignment.deliveryTime = new Date();
-      // Do NOT update SalesOrder — admin confirms delivery separately via Delivery Monitoring
-      console.log('✅ Assignment status → delivered (awaiting admin confirmation)');
-    } else if (status === 'rescheduled') {
-      // Do NOT update SalesOrder — admin handles via Delivery Monitoring
-      console.log('✅ Assignment status → rescheduled (SalesOrder unchanged)');
     } else if (status === 'failed') {
-      // Update SalesOrder status to "Missing" (failed delivery)
       await SalesOrder.findByIdAndUpdate(assignment.salesOrder, {
         status: 'Missing'
       });
-      console.log('✅ Updated SalesOrder status to "Missing"');
     }
 
     await assignment.save();
@@ -737,6 +738,12 @@ export const updateAssignmentStatus = async (req, res) => {
       message: 'Failed to update assignment',
       error: error.message,
     });
+  } finally {
+    if (orderLease && req.dbConnection) {
+      try {
+        await StockMovementService.releaseStockLeases(req.dbConnection, orderLease);
+      } catch (e) { console.error('Failed to release SO lease:', e.message); }
+    }
   }
 };
 

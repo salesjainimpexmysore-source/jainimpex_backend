@@ -293,55 +293,55 @@ export const reverseDealerInvoiceEntry = async (
  * Debit: Service Expense accounts (for each service charge)
  * Credit: Sundry Creditors
  */
-export const createSupplierInvoiceEntry = async (invoice, dbConnection, userId) => {
+export const createSupplierInvoiceEntry = async (
+  invoice,
+  dbConnection,
+  userId,
+  { session, throwOnError = false } = {}
+) => {
   try {
     const { JournalVoucher } = getModels(dbConnection);
-    
-    console.log(`📝 Creating automatic journal entry for Supplier Invoice: ${invoice.invoiceNumber}`);
-    
-    // Get system accounts
+    const postingKey = `supplier-invoice:${invoice._id}:original`;
+
+    let existingQuery = JournalVoucher.findOne({ postingKey });
+    if (session) existingQuery = existingQuery.session(session);
+    const existing = await existingQuery;
+    if (existing) return existing;
+
     const creditorsAccount = await getSystemAccount('Sundry Creditors', dbConnection);
     const purchaseAccount = await getSystemAccount('Purchase Account', dbConnection);
     const gstInputAccount = await getSystemAccount('GST Input Credit', dbConnection);
-    
+
     if (!creditorsAccount || !purchaseAccount) {
       console.error('❌ Required system accounts not found');
       return null;
     }
-    
+
+    const round2 = (n) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
     const entries = [];
-    
-    // Handle both gstAmount and totalGst field names (embedded GST, reverse-calculated)
-    const productGst = invoice.gstAmount || invoice.totalGst || 0;
 
-    // Use supplier billed total if available (what we actually owe), otherwise our calculated total
-    const invoiceTotal = invoice.supplierBilledTotal || invoice.totalAmount || 0;
-    
-    // Product amounts: invoiceTotal includes product + service charges + all taxes
-    // Calculate product portion
-    const productSubtotal = invoice.subtotal || 0;
-    const productDiscount = invoice.totalDiscount || 0;
-    const productAfterDiscount = productSubtotal - productDiscount;
-    
-    // Service charges
-    const serviceChargesSubtotal = invoice.serviceChargesSubtotal || 0;
-    const serviceChargesTax = invoice.serviceChargesTax || 0;
+    const productGst = round2(invoice.totalGst || invoice.gstAmount || 0);
+    const productSubtotal = Number(invoice.subtotal || 0);
+    const productDiscount = Number(invoice.totalDiscount || 0);
+    const productAfterDiscount = Math.max(0, productSubtotal - productDiscount);
+    const productBase = round2(Math.max(0, productAfterDiscount - productGst));
 
-    // Debit: Purchase Account (base value, EXCLUDING the embedded GST).
-    // productAfterDiscount is GST-inclusive, so the embedded GST must come out here —
-    // it is debited separately to GST Input Credit below. Debiting the inclusive
-    // amount double-counted the tax and left the voucher out of balance.
-    entries.push({
-      accountId: purchaseAccount._id,
-      accountName: purchaseAccount.accountName,
-      accountGroup: purchaseAccount.accountGroup,
-      debit: productAfterDiscount - productGst,
-      credit: 0,
-      narration: `Purchase from ${invoice.supplierName || 'Supplier'} - Invoice ${invoice.invoiceNumber}`
-    });
-    
+    const invoiceTotal = round2(invoice.supplierBilledTotal || invoice.totalAmount || 0);
+
+    // Debit: Purchase Account (base value excluding embedded GST)
+    if (productBase > 0) {
+      entries.push({
+        accountId: purchaseAccount._id,
+        accountName: purchaseAccount.accountName,
+        accountGroup: purchaseAccount.accountGroup,
+        debit: productBase,
+        credit: 0,
+        narration: `Purchase from ${invoice.supplierName || 'Supplier'} - Invoice ${invoice.invoiceNumber}`
+      });
+    }
+
     // Debit: GST Input Credit (Product GST Amount)
-    if (productGst && productGst > 0 && gstInputAccount) {
+    if (productGst > 0 && gstInputAccount) {
       entries.push({
         accountId: gstInputAccount._id,
         accountName: gstInputAccount.accountName,
@@ -350,29 +350,33 @@ export const createSupplierInvoiceEntry = async (invoice, dbConnection, userId) 
         credit: 0,
         narration: `GST on Purchase - Invoice ${invoice.invoiceNumber}`
       });
+    } else if (productGst > 0) {
+      entries.push({
+        accountId: purchaseAccount._id,
+        accountName: purchaseAccount.accountName,
+        accountGroup: purchaseAccount.accountGroup,
+        debit: productGst,
+        credit: 0,
+        narration: `Purchase GST (fallback) - Invoice ${invoice.invoiceNumber}`
+      });
     }
-    
-    // Add service charge entries
+
+    // Service charge entries
     if (invoice.serviceCharges && invoice.serviceCharges.length > 0) {
-      const { ServiceChargeMaster } = getModels(dbConnection);
-      
+      const { ServiceChargeMaster, AccountMaster } = getModels(dbConnection);
+
       for (const charge of invoice.serviceCharges) {
-        // Get service charge master to find account
         let serviceAccount;
         if (charge.serviceChargeId) {
           const chargeMaster = await ServiceChargeMaster.findById(charge.serviceChargeId);
           if (chargeMaster && chargeMaster.accountId) {
-            const { AccountMaster } = getModels(dbConnection);
             serviceAccount = await AccountMaster.findById(chargeMaster.accountId);
           }
         }
-        
-        // Fallback to default Service Expense account
+
         if (!serviceAccount) {
           serviceAccount = await getSystemAccount('Service Expense', dbConnection);
           if (!serviceAccount) {
-            // Create default Service Expense account if it doesn't exist
-            const { AccountMaster } = getModels(dbConnection);
             serviceAccount = new AccountMaster({
               accountName: 'Service Expense',
               accountGroup: 'Direct Expenses',
@@ -381,35 +385,71 @@ export const createSupplierInvoiceEntry = async (invoice, dbConnection, userId) 
               openingBalanceType: 'Dr',
               createdBy: userId
             });
-            await serviceAccount.save();
+            await serviceAccount.save(session ? { session } : undefined);
           }
         }
-        
-        // Debit: Service Expense account (amount excluding tax)
-        entries.push({
-          accountId: serviceAccount._id,
-          accountName: serviceAccount.accountName,
-          accountGroup: serviceAccount.accountGroup,
-          debit: charge.amount,
-          credit: 0,
-          narration: `${charge.chargeName} from ${invoice.supplierName} - Invoice ${invoice.invoiceNumber}`
-        });
-        
-        // Debit: GST Input Credit for service charge tax
-        if (charge.taxAmount > 0 && gstInputAccount) {
+
+        const chargeAmount = round2(charge.amount || 0);
+        if (chargeAmount > 0) {
+          entries.push({
+            accountId: serviceAccount._id,
+            accountName: serviceAccount.accountName,
+            accountGroup: serviceAccount.accountGroup,
+            debit: chargeAmount,
+            credit: 0,
+            narration: `${charge.chargeName} from ${invoice.supplierName} - Invoice ${invoice.invoiceNumber}`
+          });
+        }
+
+        const chargeTax = round2(charge.taxAmount || 0);
+        if (chargeTax > 0 && gstInputAccount) {
           entries.push({
             accountId: gstInputAccount._id,
             accountName: gstInputAccount.accountName,
             accountGroup: gstInputAccount.accountGroup,
-            debit: charge.taxAmount,
+            debit: chargeTax,
             credit: 0,
             narration: `GST on ${charge.chargeName} - Invoice ${invoice.invoiceNumber}`
+          });
+        } else if (chargeTax > 0) {
+          entries.push({
+            accountId: serviceAccount._id,
+            accountName: serviceAccount.accountName,
+            accountGroup: serviceAccount.accountGroup,
+            debit: chargeTax,
+            credit: 0,
+            narration: `Tax on ${charge.chargeName} - Invoice ${invoice.invoiceNumber}`
           });
         }
       }
     }
-    
-    // Credit: Sundry Creditors (Total Amount including GST and service charges)
+
+    // Reconcile supplierBilledTotal variance against calculated debits so voucher always balances
+    const calculatedDebitSum = round2(entries.reduce((s, e) => s + Number(e.debit || 0), 0));
+    const variance = round2(invoiceTotal - calculatedDebitSum);
+    if (Math.abs(variance) > 0.009) {
+      if (variance > 0) {
+        entries.push({
+          accountId: purchaseAccount._id,
+          accountName: purchaseAccount.accountName,
+          accountGroup: purchaseAccount.accountGroup,
+          debit: variance,
+          credit: 0,
+          narration: `Supplier bill rate/rounding difference - Invoice ${invoice.invoiceNumber}`
+        });
+      } else {
+        entries.push({
+          accountId: purchaseAccount._id,
+          accountName: purchaseAccount.accountName,
+          accountGroup: purchaseAccount.accountGroup,
+          debit: 0,
+          credit: Math.abs(variance),
+          narration: `Supplier bill discount/rounding difference - Invoice ${invoice.invoiceNumber}`
+        });
+      }
+    }
+
+    // Credit: Sundry Creditors
     entries.push({
       accountId: creditorsAccount._id,
       accountName: creditorsAccount.accountName,
@@ -418,29 +458,401 @@ export const createSupplierInvoiceEntry = async (invoice, dbConnection, userId) 
       credit: invoiceTotal,
       narration: `Purchase from ${invoice.supplierName || 'Supplier'} - Invoice ${invoice.invoiceNumber}`
     });
-    
-    const voucherNumber = await generateJournalNumber(dbConnection);
-    
-    const journalVoucher = await JournalVoucher.create({
+
+    const totalDebit = round2(entries.reduce((s, e) => s + Number(e.debit || 0), 0));
+    const totalCredit = round2(entries.reduce((s, e) => s + Number(e.credit || 0), 0));
+    const voucherNumber = await generateJournalNumber(dbConnection, { session });
+
+    const journalVoucher = new JournalVoucher({
       voucherNumber,
       voucherDate: invoice.invoiceDate || new Date(),
       voucherType: 'Purchase',
       referenceType: 'SupplierInvoice',
       referenceId: invoice._id,
       referenceNumber: invoice.invoiceNumber,
+      postingKey,
       entries,
-      totalDebit: invoiceTotal,
-      totalCredit: invoiceTotal,
+      totalDebit,
+      totalCredit,
+      totalAmount: invoiceTotal,
       narration: `Automatic entry for Supplier Invoice ${invoice.invoiceNumber}`,
       isAutoGenerated: true,
       createdBy: userId
     });
-    
+    await journalVoucher.save(session ? { session } : undefined);
+
     console.log(`✅ Journal entry created: ${voucherNumber}`);
     return journalVoucher;
-    
   } catch (error) {
     console.error('❌ Error creating supplier invoice journal entry:', error);
+    if (throwOnError) throw error;
+    return null;
+  }
+};
+
+export const reverseSupplierInvoiceEntry = async (
+  invoice,
+  dbConnection,
+  userId,
+  reason,
+  { session, throwOnError = false, reversalDate = new Date() } = {}
+) => {
+  try {
+    const { JournalVoucher } = getModels(dbConnection);
+    let originalQuery = JournalVoucher.findOne({
+      $or: [
+        { postingKey: `supplier-invoice:${invoice._id}:original` },
+        { referenceType: 'SupplierInvoice', referenceId: invoice._id, isAutoGenerated: true }
+      ]
+    });
+    if (session) originalQuery = originalQuery.session(session);
+    const original = await originalQuery;
+    if (!original) return null;
+    if (original.reversedBy) {
+      let replayQuery = JournalVoucher.findById(original.reversedBy);
+      if (session) replayQuery = replayQuery.session(session);
+      return replayQuery;
+    }
+
+    const postingKey = `supplier-invoice:${invoice._id}:reversal`;
+    const voucherNumber = await generateJournalNumber(dbConnection, { session });
+    const reversal = new JournalVoucher({
+      voucherNumber,
+      voucherDate: new Date(reversalDate),
+      voucherType: 'Purchase',
+      referenceType: 'SupplierInvoice',
+      referenceId: invoice._id,
+      referenceNumber: invoice.invoiceNumber,
+      postingKey,
+      reversalOf: original._id,
+      entries: original.entries.map((line) => ({
+        accountId: line.accountId,
+        accountName: line.accountName,
+        accountGroup: line.accountGroup,
+        debit: Number(line.credit || 0),
+        credit: Number(line.debit || 0),
+        narration: `Reversal: ${line.narration || invoice.invoiceNumber}`
+      })),
+      totalDebit: original.totalCredit,
+      totalCredit: original.totalDebit,
+      totalAmount: original.totalAmount || original.totalDebit,
+      narration: `Cancellation of Supplier Invoice ${invoice.invoiceNumber}: ${reason || 'Cancelled'}`,
+      isAutoGenerated: true,
+      createdBy: userId
+    });
+    await reversal.save(session ? { session } : undefined);
+    original.reversedBy = reversal._id;
+    await original.save(session ? { session } : undefined);
+    return reversal;
+  } catch (error) {
+    console.error('❌ Error reversing supplier invoice journal entry:', error);
+    if (throwOnError) throw error;
+    return null;
+  }
+};
+
+export const createDebitNoteEntry = async (
+  debitNote,
+  dbConnection,
+  userId,
+  { session, throwOnError = false } = {}
+) => {
+  try {
+    const { JournalVoucher } = getModels(dbConnection);
+    const postingKey = `debit-note:${debitNote._id}:original`;
+    let existingQuery = JournalVoucher.findOne({ postingKey });
+    if (session) existingQuery = existingQuery.session(session);
+    const existing = await existingQuery;
+    if (existing) return existing;
+
+    const creditorsAccount = await getSystemAccount('Sundry Creditors', dbConnection);
+    const purchaseAccount = await getSystemAccount('Purchase Account', dbConnection);
+    const gstInputAccount = await getSystemAccount('GST Input Credit', dbConnection);
+    if (!creditorsAccount || !purchaseAccount) return null;
+
+    const round2 = (n) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
+    const totalAmount = round2(debitNote.totalAmount || 0);
+    const totalGst = round2(debitNote.totalGst || 0);
+    const baseAmount = round2(Math.max(0, totalAmount - totalGst));
+
+    const entries = [
+      {
+        accountId: creditorsAccount._id,
+        accountName: creditorsAccount.accountName,
+        accountGroup: creditorsAccount.accountGroup,
+        debit: totalAmount,
+        credit: 0,
+        narration: `Debit Note ${debitNote.debitNoteNumber} - ${debitNote.supplierName || 'Supplier'}`
+      }
+    ];
+    if (baseAmount > 0) {
+      entries.push({
+        accountId: purchaseAccount._id,
+        accountName: purchaseAccount.accountName,
+        accountGroup: purchaseAccount.accountGroup,
+        debit: 0,
+        credit: baseAmount,
+        narration: `Purchase Return - Debit Note ${debitNote.debitNoteNumber}`
+      });
+    }
+    if (totalGst > 0 && gstInputAccount) {
+      entries.push({
+        accountId: gstInputAccount._id,
+        accountName: gstInputAccount.accountName,
+        accountGroup: gstInputAccount.accountGroup,
+        debit: 0,
+        credit: totalGst,
+        narration: `GST Reversal - Debit Note ${debitNote.debitNoteNumber}`
+      });
+    } else if (totalGst > 0) {
+      entries.push({
+        accountId: purchaseAccount._id,
+        accountName: purchaseAccount.accountName,
+        accountGroup: purchaseAccount.accountGroup,
+        debit: 0,
+        credit: totalGst,
+        narration: `Purchase Return GST - Debit Note ${debitNote.debitNoteNumber}`
+      });
+    }
+
+    const totalDebit = round2(entries.reduce((s, e) => s + Number(e.debit || 0), 0));
+    const totalCredit = round2(entries.reduce((s, e) => s + Number(e.credit || 0), 0));
+    const voucherNumber = await generateJournalNumber(dbConnection, { session });
+
+    const jv = new JournalVoucher({
+      voucherNumber,
+      voucherDate: debitNote.debitNoteDate || new Date(),
+      voucherType: 'Purchase',
+      referenceType: 'DebitNote',
+      referenceId: debitNote._id,
+      referenceNumber: debitNote.debitNoteNumber,
+      postingKey,
+      entries,
+      totalDebit,
+      totalCredit,
+      totalAmount,
+      narration: `Automatic entry for Debit Note ${debitNote.debitNoteNumber}`,
+      isAutoGenerated: true,
+      createdBy: userId
+    });
+    await jv.save(session ? { session } : undefined);
+    return jv;
+  } catch (error) {
+    console.error('❌ Error creating debit note journal entry:', error);
+    if (throwOnError) throw error;
+    return null;
+  }
+};
+
+export const reverseDebitNoteEntry = async (
+  debitNote,
+  dbConnection,
+  userId,
+  reason,
+  { session, throwOnError = false, reversalDate = new Date() } = {}
+) => {
+  try {
+    const { JournalVoucher } = getModels(dbConnection);
+    let origQuery = JournalVoucher.findOne({
+      $or: [
+        { postingKey: `debit-note:${debitNote._id}:original` },
+        { referenceType: 'DebitNote', referenceId: debitNote._id, isAutoGenerated: true }
+      ]
+    });
+    if (session) origQuery = origQuery.session(session);
+    const original = await origQuery;
+    if (!original) return null;
+    if (original.reversedBy) {
+      let replayQuery = JournalVoucher.findById(original.reversedBy);
+      if (session) replayQuery = replayQuery.session(session);
+      return replayQuery;
+    }
+
+    const voucherNumber = await generateJournalNumber(dbConnection, { session });
+    const reversal = new JournalVoucher({
+      voucherNumber,
+      voucherDate: new Date(reversalDate),
+      voucherType: 'Purchase',
+      referenceType: 'DebitNote',
+      referenceId: debitNote._id,
+      referenceNumber: debitNote.debitNoteNumber,
+      postingKey: `debit-note:${debitNote._id}:reversal`,
+      reversalOf: original._id,
+      entries: original.entries.map((line) => ({
+        accountId: line.accountId,
+        accountName: line.accountName,
+        accountGroup: line.accountGroup,
+        debit: Number(line.credit || 0),
+        credit: Number(line.debit || 0),
+        narration: `Reversal: ${line.narration || debitNote.debitNoteNumber}`
+      })),
+      totalDebit: original.totalCredit,
+      totalCredit: original.totalDebit,
+      totalAmount: original.totalAmount || original.totalDebit,
+      narration: `Cancellation of Debit Note ${debitNote.debitNoteNumber}: ${reason || 'Cancelled'}`,
+      isAutoGenerated: true,
+      createdBy: userId
+    });
+    await reversal.save(session ? { session } : undefined);
+    original.reversedBy = reversal._id;
+    await original.save(session ? { session } : undefined);
+    return reversal;
+  } catch (error) {
+    console.error('❌ Error reversing debit note journal entry:', error);
+    if (throwOnError) throw error;
+    return null;
+  }
+};
+
+export const createCreditNoteEntry = async (
+  creditNote,
+  dbConnection,
+  userId,
+  { session, throwOnError = false } = {}
+) => {
+  try {
+    const { JournalVoucher } = getModels(dbConnection);
+    const postingKey = `credit-note:${creditNote._id}:original`;
+    let existingQuery = JournalVoucher.findOne({ postingKey });
+    if (session) existingQuery = existingQuery.session(session);
+    const existing = await existingQuery;
+    if (existing) return existing;
+
+    const debtorsAccount = await getSystemAccount('Sundry Debtors', dbConnection, { session, throwOnError });
+    const salesAccount = await getSystemAccount('Sales Account', dbConnection, { session, throwOnError });
+    const gstPayableAccount = await getSystemAccount('GST Payable', dbConnection, { session, throwOnError: false });
+    if (!debtorsAccount || !salesAccount) return null;
+
+    const round2 = (n) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
+    const totalAmount = round2(creditNote.creditAmount || 0);
+    if (totalAmount <= 0) return null;
+    const totalGst = round2(Math.min(totalAmount, Number(creditNote.totalGst || 0)));
+    const baseAmount = round2(Math.max(0, totalAmount - totalGst));
+
+    const entries = [];
+    if (baseAmount > 0) {
+      entries.push({
+        accountId: salesAccount._id,
+        accountName: salesAccount.accountName,
+        accountGroup: salesAccount.accountGroup,
+        debit: baseAmount,
+        credit: 0,
+        narration: `Sales Return / Credit Note ${creditNote.creditNoteNumber} - ${creditNote.dealerName || 'Dealer'}`
+      });
+    }
+    if (totalGst > 0 && gstPayableAccount) {
+      entries.push({
+        accountId: gstPayableAccount._id,
+        accountName: gstPayableAccount.accountName,
+        accountGroup: gstPayableAccount.accountGroup,
+        debit: totalGst,
+        credit: 0,
+        narration: `Output GST Reversal - Credit Note ${creditNote.creditNoteNumber}`
+      });
+    } else if (totalGst > 0) {
+      entries.push({
+        accountId: salesAccount._id,
+        accountName: salesAccount.accountName,
+        accountGroup: salesAccount.accountGroup,
+        debit: totalGst,
+        credit: 0,
+        narration: `Credit Note Adjustment ${creditNote.creditNoteNumber}`
+      });
+    }
+    entries.push({
+      accountId: debtorsAccount._id,
+      accountName: debtorsAccount.accountName,
+      accountGroup: debtorsAccount.accountGroup,
+      debit: 0,
+      credit: totalAmount,
+      narration: `Credit Note ${creditNote.creditNoteNumber} - ${creditNote.dealerName || 'Dealer'}`
+    });
+
+    const totalDebit = round2(entries.reduce((s, e) => s + Number(e.debit || 0), 0));
+    const totalCredit = round2(entries.reduce((s, e) => s + Number(e.credit || 0), 0));
+    const voucherNumber = await generateJournalNumber(dbConnection, { session });
+
+    const jv = new JournalVoucher({
+      voucherNumber,
+      voucherDate: creditNote.creditNoteDate || new Date(),
+      voucherType: 'Sales',
+      referenceType: 'CreditNote',
+      referenceId: creditNote._id,
+      referenceNumber: creditNote.creditNoteNumber,
+      postingKey,
+      entries,
+      totalDebit,
+      totalCredit,
+      totalAmount,
+      narration: `Automatic entry for Credit Note ${creditNote.creditNoteNumber}`,
+      isAutoGenerated: true,
+      createdBy: userId
+    });
+    await jv.save(session ? { session } : undefined);
+    return jv;
+  } catch (error) {
+    console.error('❌ Error creating credit note journal entry:', error);
+    if (throwOnError) throw error;
+    return null;
+  }
+};
+
+export const reverseCreditNoteEntry = async (
+  creditNote,
+  dbConnection,
+  userId,
+  reason,
+  { session, throwOnError = false, reversalDate = new Date() } = {}
+) => {
+  try {
+    const { JournalVoucher } = getModels(dbConnection);
+    let origQuery = JournalVoucher.findOne({
+      $or: [
+        { postingKey: `credit-note:${creditNote._id}:original` },
+        { referenceType: 'CreditNote', referenceId: creditNote._id, isAutoGenerated: true }
+      ]
+    });
+    if (session) origQuery = origQuery.session(session);
+    const original = await origQuery;
+    if (!original) return null;
+    if (original.reversedBy) {
+      let replayQuery = JournalVoucher.findById(original.reversedBy);
+      if (session) replayQuery = replayQuery.session(session);
+      return replayQuery;
+    }
+
+    const voucherNumber = await generateJournalNumber(dbConnection, { session });
+    const reversal = new JournalVoucher({
+      voucherNumber,
+      voucherDate: new Date(reversalDate),
+      voucherType: 'Sales',
+      referenceType: 'CreditNote',
+      referenceId: creditNote._id,
+      referenceNumber: creditNote.creditNoteNumber,
+      postingKey: `credit-note:${creditNote._id}:reversal`,
+      reversalOf: original._id,
+      entries: original.entries.map((line) => ({
+        accountId: line.accountId,
+        accountName: line.accountName,
+        accountGroup: line.accountGroup,
+        debit: Number(line.credit || 0),
+        credit: Number(line.debit || 0),
+        narration: `Reversal: ${line.narration || creditNote.creditNoteNumber}`
+      })),
+      totalDebit: original.totalCredit,
+      totalCredit: original.totalDebit,
+      totalAmount: original.totalAmount || original.totalDebit,
+      narration: `Cancellation of Credit Note ${creditNote.creditNoteNumber}: ${reason || 'Cancelled'}`,
+      isAutoGenerated: true,
+      createdBy: userId
+    });
+    await reversal.save(session ? { session } : undefined);
+    original.reversedBy = reversal._id;
+    await original.save(session ? { session } : undefined);
+    return reversal;
+  } catch (error) {
+    console.error('❌ Error reversing credit note journal entry:', error);
+    if (throwOnError) throw error;
     return null;
   }
 };

@@ -3268,14 +3268,22 @@ export const deleteDealerInvoice = async (req, res) => {
     if (invoice.status === "Draft" || invoice.isDraft) {
       console.log(`🗑️ Permanently deleting draft invoice ${invoice._id}`);
       
-      // Release sales order
+      // Release sales order only if not already delivered
       if (invoice.salesOrder) {
-        await SalesOrder.findByIdAndUpdate(
-          invoice.salesOrder,
-          { status: "Confirmed" },
-          { session }
-        );
-        console.log(`✅ Sales order ${invoice.salesOrder} released`);
+        const salesOrder = await SalesOrder.findById(invoice.salesOrder).session(session);
+        const hasDeliveryMovements = salesOrder
+          ? await StockMovement.exists({
+              salesOrder: salesOrder._id,
+              movementRole: 'DELIVERY'
+            }).session(session)
+          : false;
+        if (salesOrder && !hasDeliveryMovements && !['Delivered', 'Completed'].includes(salesOrder.status)) {
+          salesOrder.status = 'Confirmed';
+          await salesOrder.save({ session });
+          console.log(`✅ Sales order ${invoice.salesOrder} released`);
+        } else if (salesOrder) {
+          console.log(`ℹ️ Sales order ${salesOrder.orderNumber || invoice.salesOrder} stays ${salesOrder.status} (already delivered)`);
+        }
       }
       
       // Permanently delete the draft
@@ -3362,14 +3370,20 @@ export const deleteDealerInvoice = async (req, res) => {
         const salesOrder = await SalesOrder.findById(invoice.salesOrder).session(session);
         
         if (salesOrder) {
-          console.log(`📋 Releasing sales order ${salesOrder.orderNumber} - setting status back to Confirmed`);
-          
-          // Set status back to Confirmed so it can be invoiced again
-          salesOrder.status = 'Confirmed';
-          await salesOrder.save({ session });
-          salesOrderReleased = true;
-          
-          console.log(`✅ Sales order ${salesOrder.orderNumber} released - can create new invoice`);
+          const hasDeliveryMovements = await StockMovement.exists({
+            salesOrder: salesOrder._id,
+            movementRole: 'DELIVERY'
+          }).session(session);
+
+          if (!hasDeliveryMovements && !['Delivered', 'Completed'].includes(salesOrder.status)) {
+            console.log(`📋 Releasing sales order ${salesOrder.orderNumber} - setting status back to Confirmed`);
+            salesOrder.status = 'Confirmed';
+            await salesOrder.save({ session });
+            salesOrderReleased = true;
+            console.log(`✅ Sales order ${salesOrder.orderNumber} released - can create new invoice`);
+          } else {
+            console.log(`ℹ️ Keeping sales order ${salesOrder.orderNumber} as ${salesOrder.status} (already delivered; preventing re-dispatch/double-restore)`);
+          }
         }
       } catch (soError) {
         console.error('Error releasing Sales Order during invoice cancellation:', soError);

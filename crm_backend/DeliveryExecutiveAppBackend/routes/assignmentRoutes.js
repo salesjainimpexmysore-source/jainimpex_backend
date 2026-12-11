@@ -1,4 +1,5 @@
 import express from 'express';
+import StockMovementService from '../../services/stockMovementService.js';
 const router = express.Router();
 import {
   assignOrders,
@@ -90,6 +91,7 @@ router.put('/assignment/:assignmentId/change-date', protectAdmin, attachDeModels
 
 // ─── Admin: Cancel assignment ────────────────────────────────
 router.delete('/assignment/:assignmentId/cancel', protectAdmin, attachDeModels, async (req, res) => {
+  let orderLease = null;
   try {
     const { DeliveryAssignment, SalesOrder } = req.deModels;
     const { assignmentId } = req.params;
@@ -104,8 +106,17 @@ router.delete('/assignment/:assignmentId/cancel', protectAdmin, attachDeModels, 
       return res.status(400).json({ success: false, message: 'Cannot cancel a confirmed delivery' });
     }
 
-    // Revert SalesOrder to Confirmed (back in pool)
-    await SalesOrder.findByIdAndUpdate(assignment.salesOrder, { status: 'Confirmed' });
+    if (assignment.salesOrder && req.dbConnection) {
+      orderLease = await StockMovementService.acquireStockLeases(
+        req.dbConnection,
+        [`SALES_ORDER:${assignment.salesOrder}`]
+      );
+    }
+
+    const currentOrder = await SalesOrder.findById(assignment.salesOrder).select('status').lean();
+    if (currentOrder && currentOrder.status !== 'Delivered' && currentOrder.status !== 'Cancelled') {
+      await SalesOrder.findByIdAndUpdate(assignment.salesOrder, { status: 'Confirmed' });
+    }
 
     // Delete the assignment
     await DeliveryAssignment.findByIdAndDelete(assignmentId);
@@ -114,6 +125,12 @@ router.delete('/assignment/:assignmentId/cancel', protectAdmin, attachDeModels, 
   } catch (error) {
     console.error('Cancel assignment error:', error);
     res.status(500).json({ success: false, message: 'Failed to cancel assignment', error: error.message });
+  } finally {
+    if (orderLease && req.dbConnection) {
+      try {
+        await StockMovementService.releaseStockLeases(req.dbConnection, orderLease);
+      } catch (e) { console.error('Failed to release SO lease:', e.message); }
+    }
   }
 });
 

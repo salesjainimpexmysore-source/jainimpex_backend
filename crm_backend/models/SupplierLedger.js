@@ -41,10 +41,6 @@ const supplierLedgerSchema = new mongoose.Schema({
     ref: "DebitNote"
   },
   debitNoteNumber: String,
-  debitAmount: {
-    type: Number,
-    default: 0
-  },
   
   // Payment Information
   paymentMade: {
@@ -154,11 +150,12 @@ const supplierLedgerSchema = new mongoose.Schema({
 supplierLedgerSchema.pre("save", async function(next) {
   if (this.isNew) {
     // Get the last entry for this supplier to calculate running balance
+    const session = this.$session?.();
     const lastEntry = await this.constructor.findOne(
       { supplier: this.supplier },
       {},
       { sort: { 'createdAt': -1 } }
-    );
+    ).session(session || null);
     
     let previousBalance = 0;
     if (lastEntry) {

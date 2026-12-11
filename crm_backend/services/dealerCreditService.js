@@ -5,7 +5,7 @@ import { dealerInvoiceSchema } from '../models/DealerInvoice.js';
 import { salesOrderSchema } from '../models/SalesOrder.js';
 import { calculateDiscountLine } from '../utils/sequentialDiscountPolicy.js';
 
-const CREDIT_RESERVED_ORDER_STATUSES = ['Confirmed', 'Processing', 'In Transit', 'Delivered'];
+const CREDIT_RESERVED_ORDER_STATUSES = ['Confirmed', 'Processing', 'In Transit', 'Missing', 'Rescheduled', 'Delivered'];
 const NON_FINANCIAL_ORDER_LEDGER_TYPES = ['Order Confirmed', 'Order Confirmed - Reversed'];
 
 const getModels = (dbConnection) => ({

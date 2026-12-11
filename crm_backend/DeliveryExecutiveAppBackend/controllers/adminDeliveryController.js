@@ -1,3 +1,5 @@
+import StockMovementService from '../../services/stockMovementService.js';
+
 const de = (req) => req.deModels;
 
 // Get all pending reschedule requests
@@ -44,8 +46,9 @@ export const getPendingReschedules = async (req, res) => {
 
 // Approve reschedule request
 export const approveReschedule = async (req, res) => {
+  let orderLease = null;
   try {
-    const { DeliveryAssignment } = de(req);
+    const { DeliveryAssignment, SalesOrder } = de(req);
     const { assignmentId } = req.params;
     const { approvedDate, notes } = req.body;
 
@@ -105,6 +108,13 @@ export const approveReschedule = async (req, res) => {
       assignment.notes = (assignment.notes || '') + `\nAdmin note: ${notes}`;
     }
 
+    if (assignment.salesOrder && req.dbConnection) {
+      orderLease = await StockMovementService.acquireStockLeases(
+        req.dbConnection,
+        [`SALES_ORDER:${assignment.salesOrder}`]
+      );
+    }
+
     await assignment.save();
 
     // Update SalesOrder
@@ -125,6 +135,12 @@ export const approveReschedule = async (req, res) => {
       message: 'Failed to approve reschedule',
       error: error.message
     });
+  } finally {
+    if (orderLease && req.dbConnection) {
+      try {
+        await StockMovementService.releaseStockLeases(req.dbConnection, orderLease);
+      } catch (e) { console.error('Failed to release SO lease:', e.message); }
+    }
   }
 };
 

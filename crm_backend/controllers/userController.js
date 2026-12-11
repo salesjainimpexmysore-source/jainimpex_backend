@@ -66,9 +66,9 @@ const validateUsername = (username) => {
   return null;
 };
 
-// Validate email format if provided (email is optional). Returns error or null.
+// Validate email format (required by User schema). Returns error or null.
 const validateEmailFormat = (email) => {
-  if (!email || !email.trim()) return null; // optional
+  if (!email || !email.trim()) return 'Email is required';
   const e = email.trim();
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) return 'Please enter a valid email address';
   return null;
@@ -397,8 +397,12 @@ export const updateUser = async (req, res) => {
     user.phone = phone;
     user.role = role;
     user.status = status;
-    user.permissions = permissions;
-    user.assignedRegions = assignedRegions;
+    if (permissions !== undefined) {
+      user.permissions = permissions;
+    }
+    if (assignedRegions !== undefined) {
+      user.assignedRegions = assignedRegions;
+    }
     if (normalizedDiscountLevels.value !== undefined) {
       user.allowedDiscountLevels = normalizedDiscountLevels.value;
     }
@@ -410,10 +414,13 @@ export const updateUser = async (req, res) => {
       console.log(`Password updated for user: ${email}`);
     }
     
-    // Make the persisted role part of the save condition so a concurrent
-    // promotion cannot expose a Super Admin to this non-Super Admin update.
-    if (!isSuperAdminActor(req)) {
-      user.$where = { role: { $ne: 'super_admin' } };
+    // Clear active session if user is deactivated
+    if (status === 'Inactive') {
+      user.activeSessionId = null;
+    }
+
+    if (!isSuperAdminActor(req) && user.role === 'super_admin') {
+      return rejectUnauthorizedSuperAdminMutation(req, res, { targetRole: user.role });
     }
 
     try {
@@ -581,6 +588,13 @@ export const updateUserStatus = async (req, res) => {
     const { User } = getModels(req.dbConnection);
     
     const { status } = req.body;
+    if (status === 'Inactive' && String(req.params.id) === String(req.user._id)) {
+      return res.status(400).json({
+        success: false,
+        message: 'You cannot deactivate your own account.'
+      });
+    }
+
     const targetUser = await User.findById(req.params.id).select('role');
 
     if (!targetUser) {
@@ -594,9 +608,13 @@ export const updateUserStatus = async (req, res) => {
       return;
     }
 
+    const statusUpdate = status === 'Inactive'
+      ? { status, activeSessionId: null }
+      : { status };
+
     const updatedUser = await User.findOneAndUpdate(
       getSuperAdminSafeMutationFilter(req, req.params.id),
-      { status },
+      statusUpdate,
       { new: true, runValidators: true }
     ).select('-password');
 
@@ -627,7 +645,7 @@ export const exportUsersToPDF = async (req, res) => {
     console.log('Export users PDF request:', req.query);
     console.log('Current user:', req.user);
     
-    const { search = '', status, role, startDate, endDate } = req.query;
+    const { search = '', status, role, excludeRole, startDate, endDate } = req.query;
     
     // Build filter object (same as getUsers)
     const filter = {};
@@ -646,6 +664,8 @@ export const exportUsersToPDF = async (req, res) => {
     
     if (role && role !== 'All') {
       filter.role = role;
+    } else if (excludeRole) {
+      filter.role = { $ne: excludeRole };
     }
 
     // Date range filter

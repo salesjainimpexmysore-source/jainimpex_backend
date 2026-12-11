@@ -1,49 +1,30 @@
-import mongoose from 'mongoose';
+import 'dotenv/config';
 import StockMovementService from '../services/stockMovementService.js';
-import StockMovement from '../models/Stock.js';
-
-// Connect to MongoDB
-const connectDB = async () => {
-  try {
-    await mongoose.connect(process.env.MONGODB_URI || 'mongodb://localhost:27017/crm_backend');
-    console.log('MongoDB connected successfully');
-  } catch (error) {
-    console.error('MongoDB connection error:', error);
-    process.exit(1);
-  }
-};
+import { initializeAllConnections, getValidCompanies, getCompanyConnection } from '../config/multiDatabase.js';
+import { stockMovementSchema } from '../models/Stock.js';
 
 const recalculateStock = async () => {
   try {
-    console.log('🔍 Starting stock balance recalculation...');
-    
-    // Recalculate all balances
-    await StockMovementService.recalculateBalances();
-    
-    console.log('✅ Stock balance recalculation completed successfully');
-    
-    // Show some sample data
-    const sampleMovements = await StockMovement.find({})
-      .populate('productId', 'productCode itemName')
-      .populate('warehouseId', 'name')
-      .sort({ date: -1 })
-      .limit(5);
-    
-    console.log('📊 Sample movements after recalculation:');
-    sampleMovements.forEach((movement, index) => {
-      console.log(`${index + 1}. ${movement.productId?.productCode} - ${movement.warehouseId?.name} - ${movement.type} ${movement.quantity} (Balance: ${movement.balance})`);
-    });
-    
+    console.log('🔍 Initializing multi-company database connections...');
+    await initializeAllConnections();
+
+    for (const company of getValidCompanies()) {
+      const dbConnection = getCompanyConnection(company);
+      console.log(`🔍 Recalculating stock balances for ${company}...`);
+      await StockMovementService.recalculateBalances(dbConnection);
+
+      const StockMovement =
+        dbConnection.models.StockMovement ||
+        dbConnection.model('StockMovement', stockMovementSchema);
+      const count = await StockMovement.countDocuments({});
+      console.log(`✅ [${company}] Recalculated ${count} movement records`);
+    }
   } catch (error) {
     console.error('❌ Error recalculating stock balances:', error);
+    process.exitCode = 1;
   } finally {
-    await mongoose.disconnect();
-    console.log('🔌 Disconnected from MongoDB');
-    process.exit(0);
+    process.exit();
   }
 };
 
-// Run the recalculation
-connectDB().then(() => {
-  recalculateStock();
-});
+recalculateStock();

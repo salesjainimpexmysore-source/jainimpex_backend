@@ -427,6 +427,8 @@ export const getPurchaseOrders = async (req, res) => {
       purchaseOrders = await PurchaseOrder.find({ _id: { $in: poIds } })
         .populate("supplierId", "name companyName email gstin contactPerson")
         .populate("warehouseId", "name address contact")
+        .populate("createdBy", "name email")
+        .populate("approvedBy", "name email")
         .populate(
           "lines.productId",
           "itemName productCode HSNCode description gst"
@@ -440,6 +442,8 @@ export const getPurchaseOrders = async (req, res) => {
         PurchaseOrder.find(query)
           .populate("supplierId", "name companyName email gstin contactPerson")
           .populate("warehouseId", "name address contact")
+          .populate("createdBy", "name email")
+          .populate("approvedBy", "name email")
           .populate(
             "lines.productId",
             "itemName productCode HSNCode description gst"
@@ -611,6 +615,8 @@ export const getPurchaseOrderById = async (req, res) => {
         "name companyName email gstin contactPerson phone address"
       )
       .populate("warehouseId", "name address contact")
+      .populate("createdBy", "name email")
+      .populate("approvedBy", "name email")
       .populate(
         "lines.productId",
         "itemName productCode HSNCode description gst rateSlabs"

@@ -408,50 +408,67 @@ const supplierInvoiceSchema = new mongoose.Schema({
   timestamps: true
 });
 
-// Pre-save middleware to calculate amounts and dates
+// Pre-save for item & header financial calculations (unitPrice is GST-inclusive MRP)
 supplierInvoiceSchema.pre("save", function(next) {
-  // Calculate due date.
-  //
-  // `creditDays: 0` means "due on the invoice date" — a real value, and a
-  // truthiness check would SKIP the assignment and leave `dueDate` unset, so the
-  // invoice never appears in the payables aging report. Checked against
-  // null/undefined instead. Mirrors models/DealerInvoice.js.
+  // Calculate due date (`creditDays: 0` means due on invoiceDate; check !== null && !== undefined).
   if (this.invoiceDate && this.creditDays !== null && this.creditDays !== undefined) {
     const dueDate = addCreditDays(this.invoiceDate, this.creditDays);
     if (dueDate) this.dueDate = dueDate;
   }
 
-  // Calculate financial amounts (only if not already provided)
-  if (this.subtotal === undefined || this.subtotal === 0) {
-    this.subtotal = this.items.reduce((sum, item) => {
-      return sum + (item.quantity * item.unitPrice);
-    }, 0);
-  }
+  // Recompute per-item embedded GST & totals cleanly
+  (this.items || []).forEach(item => {
+    const baseAmount = (item.quantity || 0) * (item.unitPrice || 0);
+    item.subtotal = baseAmount;
 
-  if (this.totalGst === undefined || this.totalGst === 0) {
-    this.totalGst = this.items.reduce((sum, item) => {
-      return sum + (item.gstAmount || 0);
-    }, 0);
-  }
+    let totalDiscount = item.discountAmount || 0;
+    if (item.purchaseDiscount) {
+      const hasExplicitDiscountAmounts =
+        Number(item.purchaseDiscount.directDiscountAmount || 0) > 0 ||
+        Number(item.purchaseDiscount.supplierExtraDiscountAmount || 0) > 0 ||
+        Number(item.purchaseDiscount.floatingDiscountAmount || 0) > 0;
 
-  // Calculate purchase discount amounts (new structure)
-  if (this.totalDirectDiscount === undefined) {
-    this.totalDirectDiscount = this.items.reduce((sum, item) => {
-      return sum + (item.purchaseDiscount?.directDiscountAmount || 0);
-    }, 0);
-  }
+      if (hasExplicitDiscountAmounts) {
+        totalDiscount =
+          Number(item.purchaseDiscount.directDiscountAmount || 0) +
+          Number(item.purchaseDiscount.supplierExtraDiscountAmount || 0) +
+          Number(item.purchaseDiscount.floatingDiscountAmount || 0);
+      } else {
+        const directDiscount = (baseAmount * (item.purchaseDiscount.directDiscountPercentage || 0)) / 100;
+        const afterDirectDiscount = baseAmount - directDiscount;
+        const extraDiscount = (afterDirectDiscount * (item.purchaseDiscount.supplierExtraDiscountPercentage || 0)) / 100;
+        const afterExtra = afterDirectDiscount - extraDiscount;
+        const floatingDiscount = (afterExtra * (item.purchaseDiscount.floatingDiscountPercentage || 0)) / 100;
+        totalDiscount = directDiscount + extraDiscount + floatingDiscount;
 
-  if (this.totalFloatingDiscount === undefined) {
-    this.totalFloatingDiscount = this.items.reduce((sum, item) => {
-      return sum + (item.purchaseDiscount?.floatingDiscountAmount || 0);
-    }, 0);
-  }
+        item.purchaseDiscount.directDiscountAmount = directDiscount;
+        item.purchaseDiscount.supplierExtraDiscountAmount = extraDiscount;
+        item.purchaseDiscount.floatingDiscountAmount = floatingDiscount;
+      }
 
-  if (this.totalDiscount === undefined) {
-    this.totalDiscount = this.totalDirectDiscount + this.totalFloatingDiscount;
-  }
+      item.purchaseDiscount.totalDiscountAmount = totalDiscount;
+      item.purchaseDiscount.totalDiscountPercentage = baseAmount > 0 ? ((totalDiscount / baseAmount) * 100) : 0;
+      item.discountAmount = totalDiscount;
+      item.discountPercentage = item.purchaseDiscount.totalDiscountPercentage;
+    }
 
-  // Update purchase discount summary
+    const afterAllDiscounts = Math.max(0, baseAmount - totalDiscount);
+    const gstPct = Number(item.gst || 0);
+    // unitPrice is MRP (GST-inclusive): extract embedded GST rather than adding on top
+    item.gstAmount = gstPct > 0 ? afterAllDiscounts - afterAllDiscounts / (1 + gstPct / 100) : 0;
+    item.totalPrice = afterAllDiscounts;
+  });
+
+  this.subtotal = (this.items || []).reduce((sum, item) => sum + ((item.quantity || 0) * (item.unitPrice || 0)), 0);
+  this.totalGst = (this.items || []).reduce((sum, item) => sum + (item.gstAmount || 0), 0);
+  this.totalDirectDiscount = (this.items || []).reduce((sum, item) => (
+    sum + Number(item.purchaseDiscount?.directDiscountAmount || 0) + Number(item.purchaseDiscount?.supplierExtraDiscountAmount || 0)
+  ), 0);
+  this.totalFloatingDiscount = (this.items || []).reduce((sum, item) => (
+    sum + Number(item.purchaseDiscount?.floatingDiscountAmount || 0)
+  ), 0);
+  this.totalDiscount = (this.items || []).reduce((sum, item) => sum + (item.discountAmount || 0), 0);
+
   if (this.purchaseDiscountSummary) {
     this.purchaseDiscountSummary.directDiscountApplied = this.totalDirectDiscount > 0;
     this.purchaseDiscountSummary.floatingDiscountApplied = this.totalFloatingDiscount > 0;
@@ -459,22 +476,20 @@ supplierInvoiceSchema.pre("save", function(next) {
     this.purchaseDiscountSummary.savingsPercentage = this.subtotal > 0 ? ((this.totalDiscount / this.subtotal) * 100) : 0;
   }
 
-  // Legacy discount calculations (for backward compatibility)
   this.totalDiscountPercentage = (this.directDiscountPercentage || 0) + (this.floatingDiscountPercentage || 0);
   this.totalDiscountAmount = Math.max(this.totalDiscount, (this.subtotal * this.totalDiscountPercentage) / 100);
 
-  // Calculate product total: subtotal - discount + GST
-  const productTotal = this.subtotal - this.totalDiscount + this.totalGst;
-  
-  // Calculate service charges totals
+  // MRP-inclusive product total already contains embedded GST
+  const productTotal = Math.max(0, this.subtotal - this.totalDiscount);
+
+  // Service charges totals
   this.serviceCharges = this.serviceCharges || [];
   this.serviceCharges.forEach(charge => {
-    // Calculate tax amounts if applicable
     if (charge.taxApplicable && charge.taxRate > 0) {
       const taxAmount = (charge.amount * charge.taxRate) / 100;
       charge.cgst = taxAmount / 2;
       charge.sgst = taxAmount / 2;
-      charge.igst = 0; // For now, intra-state only. TODO: Add inter-state logic
+      charge.igst = 0;
       charge.taxAmount = taxAmount;
       charge.totalAmount = charge.amount + taxAmount;
     } else {
@@ -485,54 +500,14 @@ supplierInvoiceSchema.pre("save", function(next) {
       charge.totalAmount = charge.amount;
     }
   });
-  
+
   this.serviceChargesSubtotal = this.serviceCharges.reduce((sum, charge) => sum + (charge.amount || 0), 0);
   this.serviceChargesTax = this.serviceCharges.reduce((sum, charge) => sum + (charge.taxAmount || 0), 0);
   this.serviceChargesTotal = this.serviceCharges.reduce((sum, charge) => sum + (charge.totalAmount || 0), 0);
-  
-  // Grand total = products + service charges
+
   this.totalAmount = productTotal + this.serviceChargesTotal;
+  this.grandTotal = this.totalAmount;
 
-  next();
-});
-
-// Pre-save for item calculations
-supplierInvoiceSchema.pre("save", function(next) {
-  this.items.forEach(item => {
-    const baseAmount = item.quantity * item.unitPrice;
-    
-    // Set subtotal for the item
-    if (!item.subtotal) {
-      item.subtotal = baseAmount;
-    }
-    
-    // Calculate purchase discounts if present
-    if (item.purchaseDiscount) {
-      const directDiscount = (baseAmount * (item.purchaseDiscount.directDiscountPercentage || 0)) / 100;
-      const afterDirectDiscount = baseAmount - directDiscount;
-      const floatingDiscount = (afterDirectDiscount * (item.purchaseDiscount.floatingDiscountPercentage || 0)) / 100;
-      const totalDiscount = directDiscount + floatingDiscount;
-      const afterAllDiscounts = baseAmount - totalDiscount;
-      
-      // Update purchase discount amounts
-      item.purchaseDiscount.directDiscountAmount = directDiscount;
-      item.purchaseDiscount.floatingDiscountAmount = floatingDiscount;
-      item.purchaseDiscount.totalDiscountAmount = totalDiscount;
-      item.purchaseDiscount.totalDiscountPercentage = baseAmount > 0 ? ((totalDiscount / baseAmount) * 100) : 0;
-      
-      // Update legacy discount fields for backward compatibility
-      item.discountAmount = totalDiscount;
-      item.discountPercentage = item.purchaseDiscount.totalDiscountPercentage;
-      
-      // Calculate GST on discounted amount
-      item.gstAmount = (afterAllDiscounts * (item.gst || 0)) / 100;
-      item.totalPrice = afterAllDiscounts + item.gstAmount;
-    } else {
-      // No purchase discount - calculate normally
-      item.gstAmount = (baseAmount * (item.gst || 0)) / 100;
-      item.totalPrice = baseAmount + item.gstAmount;
-    }
-  });
   next();
 });
 

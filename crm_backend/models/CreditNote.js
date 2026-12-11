@@ -48,9 +48,65 @@ const creditNoteSchema = new mongoose.Schema({
   // Status Management
   status: {
     type: String,
-    enum: ["Pending", "Approved", "Rejected", "Partial"],
+    enum: ["Pending", "Approved", "Rejected", "Partial", "Cancelled"],
     default: "Pending"
   },
+  warehouse: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "Warehouse"
+  },
+  warehouseName: {
+    type: String,
+    trim: true
+  },
+  totalGst: {
+    type: Number,
+    default: 0,
+    min: 0
+  },
+  items: [
+    {
+      product: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "Product",
+        required: true
+      },
+      productName: String,
+      productCode: String,
+      quantity: {
+        type: Number,
+        required: true,
+        min: 1
+      },
+      unitPrice: {
+        type: Number,
+        default: 0,
+        min: 0
+      },
+      gst: {
+        type: Number,
+        default: 0,
+        min: 0
+      },
+      gstAmount: {
+        type: Number,
+        default: 0,
+        min: 0
+      },
+      totalPrice: {
+        type: Number,
+        default: 0,
+        min: 0
+      },
+      reason: String
+    }
+  ],
+  cancelledBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "User"
+  },
+  cancelledAt: Date,
+  cancellationReason: String,
   
   // Approval Information
   approvedBy: {

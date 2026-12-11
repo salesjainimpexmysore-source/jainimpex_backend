@@ -6,6 +6,8 @@ import { dirname } from 'path';
 import { getDeModels } from '../utils/deDbHelper.js';
 import { sendPushNotification } from '../../services/firebaseNotificationService.js';
 import { notifyDeliveryCompleted, notifyDeliveryFailed, notifyDeliveryRescheduled } from '../../services/adminNotificationService.js';
+import StockMovementService from '../../services/stockMovementService.js';
+import { updateSalesOrderStatus } from '../../controllers/salesOrderController.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -432,14 +434,54 @@ export const adminConfirmDelivery = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Assignment is not in delivered status' });
     }
 
-    // Update assignment
+    const salesOrderDoc = await SalesOrder.findById(assignment.salesOrder).select('status');
+    if (!salesOrderDoc) {
+      return res.status(404).json({ success: false, message: 'Sales order not found' });
+    }
+
+    if (salesOrderDoc.status !== 'Delivered') {
+      let delegateStatusCode = 200;
+      let delegatePayload = null;
+      const mockRes = {
+        status(code) {
+          delegateStatusCode = code;
+          return this;
+        },
+        json(payload) {
+          delegatePayload = payload;
+          return payload;
+        }
+      };
+
+      const plainUser = typeof req.user?.toObject === 'function' ? req.user.toObject() : (req.user || {});
+      await updateSalesOrderStatus(
+        {
+          dbConnection: req.dbConnection,
+          user: {
+            ...plainUser,
+            _id: plainUser._id || plainUser.userId
+          },
+          params: { id: assignment.salesOrder.toString() },
+          body: {
+            status: 'Delivered',
+            remarks: `Delivery confirmed by admin for assignment ${assignment.assignmentNumber || assignmentId}`
+          }
+        },
+        mockRes
+      );
+
+      if (delegateStatusCode >= 400 || delegatePayload?.success === false) {
+        return res.status(delegateStatusCode >= 400 ? delegateStatusCode : 400).json(
+          delegatePayload || { success: false, message: 'Failed to mark Sales Order Delivered' }
+        );
+      }
+    }
+
+    // Update assignment only after SalesOrder stock/lifecycle transition succeeds
     assignment.adminConfirmed = true;
     assignment.adminConfirmedAt = new Date();
     assignment.adminConfirmedBy = req.user.userId || req.user._id;
     await assignment.save();
-
-    // NOW update SalesOrder status
-    await SalesOrder.findByIdAndUpdate(assignment.salesOrder, { status: 'Delivered' });
 
     console.log(`✅ Admin confirmed delivery for assignment ${assignmentId}`);
 
@@ -492,6 +534,7 @@ export const adminRejectDelivery = async (req, res) => {
 // ADMIN: HANDLE FAILED — Reassign or Cancel
 // ─────────────────────────────────────────────────────────────
 export const adminHandleFailed = async (req, res) => {
+  let orderLease = null;
   try {
     const { DeliveryAssignment, SalesOrder } = de(req);
     const { assignmentId } = req.params;
@@ -506,18 +549,19 @@ export const adminHandleFailed = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Assignment is not in failed status' });
     }
 
-    if (action === 'cancel') {
-      assignment.status = 'cancelled';
-      await assignment.save();
-      // Revert SalesOrder to Confirmed so it can be reassigned or cancelled from sales dashboard
-      await SalesOrder.findByIdAndUpdate(assignment.salesOrder, { status: 'Confirmed' });
-      return res.json({ success: true, message: 'Assignment cancelled. Order reverted to Confirmed.' });
-    }
+    const leaseKeys = [`SALES_ORDER:${assignment.salesOrder}`];
+    orderLease = await StockMovementService.acquireStockLeases(req.dbConnection, leaseKeys);
 
-    // Default: mark as ready for reassignment (revert to Confirmed in SalesOrder)
+    const salesOrderDoc = await SalesOrder.findById(assignment.salesOrder).select('status');
+    if (salesOrderDoc && !['Delivered', 'Cancelled', 'Rejected'].includes(salesOrderDoc.status)) {
+      await SalesOrder.findByIdAndUpdate(assignment.salesOrder, { status: 'Confirmed' });
+    }
     assignment.status = 'cancelled';
     await assignment.save();
-    await SalesOrder.findByIdAndUpdate(assignment.salesOrder, { status: 'Confirmed' });
+
+    if (action === 'cancel') {
+      return res.json({ success: true, message: 'Assignment cancelled. Order reverted to Confirmed.' });
+    }
 
     res.json({
       success: true,
@@ -526,5 +570,11 @@ export const adminHandleFailed = async (req, res) => {
   } catch (error) {
     console.error('Admin handle failed error:', error);
     res.status(500).json({ success: false, message: 'Failed to handle', error: error.message });
+  } finally {
+    if (orderLease) {
+      await StockMovementService.releaseStockLeases(req.dbConnection, orderLease).catch((err) => {
+        console.error('Failed to release SO lease:', err.message);
+      });
+    }
   }
 };

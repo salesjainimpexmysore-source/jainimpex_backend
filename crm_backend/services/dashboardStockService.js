@@ -17,18 +17,17 @@ export const getLowStockSnapshot = async ({ Product, StockMovement, Warehouse })
   const latestWarehouseBalances = await StockMovement.aggregate([
     { $match: { productId: { $in: productIds } } },
     {
-      $sort: {
-        productId: 1,
-        warehouseId: 1,
-        date: -1,
-        createdAt: -1,
-        _id: -1
-      }
-    },
-    {
       $group: {
         _id: { productId: '$productId', warehouseId: '$warehouseId' },
-        currentStock: { $first: '$balance' }
+        currentStock: {
+          $sum: {
+            $cond: [
+              { $eq: ['$type', 'IN'] },
+              '$quantity',
+              { $multiply: ['$quantity', -1] }
+            ]
+          }
+        }
       }
     }
   ]);
@@ -153,11 +152,18 @@ export const getInventoryRiskSnapshot = async ({
   const [latestBalances, movementActivity, inwardActivity, demandActivity, grnCosts, openingCosts] = await Promise.all([
     StockMovement.aggregate([
       { $match: movementMatch },
-      { $sort: { productId: 1, warehouseId: 1, date: -1, createdAt: -1, _id: -1 } },
       {
         $group: {
           _id: { productId: '$productId', warehouseId: '$warehouseId' },
-          currentStock: { $first: '$balance' }
+          currentStock: {
+            $sum: {
+              $cond: [
+                { $eq: ['$type', 'IN'] },
+                '$quantity',
+                { $multiply: ['$quantity', -1] }
+              ]
+            }
+          }
         }
       }
     ]),

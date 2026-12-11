@@ -110,22 +110,28 @@ const findGRNUsingPurchaseOrder = (GRN, purchaseOrderId, session = null) => {
 
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-// Validate GRN quantities
+// Validate GRN quantities (0 received allowed for full shortage; accepted = received - damage)
 const validateGRNQuantities = (items) => {
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new Error('At least one GRN item is required');
+  }
   for (const item of items) {
-    if (!item.receivedQuantity || item.receivedQuantity <= 0) {
-      throw new Error(`Received quantity must be greater than 0 for product ${item.productId}`);
+    const receivedQty = Number(item.receivedQuantity);
+    const damageQty = Number(item.damageQuantity || 0);
+
+    if (!Number.isFinite(receivedQty) || receivedQty < 0) {
+      throw new Error(`Received quantity cannot be negative for product ${item.productId}`);
     }
-    
-    if (item.damageQuantity < 0) {
+
+    if (!Number.isFinite(damageQty) || damageQty < 0) {
       throw new Error(`Damage quantity cannot be negative for product ${item.productId}`);
     }
-    
-    if (item.damageQuantity > item.receivedQuantity) {
-      throw new Error(`Damage quantity (${item.damageQuantity}) cannot exceed received quantity (${item.receivedQuantity}) for product ${item.productId}`);
+
+    if (damageQty > receivedQty) {
+      throw new Error(`Damage quantity (${damageQty}) cannot exceed received quantity (${receivedQty}) for product ${item.productId}`);
     }
-    
-    const acceptedQty = item.receivedQuantity - (item.damageQuantity || 0);
+
+    const acceptedQty = receivedQty - damageQty;
     if (acceptedQty < 0) {
       throw new Error(`Accepted quantity cannot be negative for product ${item.productId}`);
     }
@@ -134,7 +140,7 @@ const validateGRNQuantities = (items) => {
 
 export const createGRN = async (req, res) => {
   // Get models from company-specific connection
-  const { GRN, PurchaseOrder } = getModels(req.dbConnection);
+  const { GRN, PurchaseOrder, Warehouse } = getModels(req.dbConnection);
   
   // Start MongoDB session for transaction from company-specific connection
   const session = await req.dbConnection.startSession();
@@ -152,6 +158,22 @@ export const createGRN = async (req, res) => {
       receivedBy,
       inspectedBy
     } = req.body;
+
+    if (!warehouseId || !mongoose.Types.ObjectId.isValid(warehouseId)) {
+      await session.abortTransaction();
+      return res.status(400).json({
+        success: false,
+        message: 'A valid Warehouse ID is required'
+      });
+    }
+    const targetWarehouse = await Warehouse.findById(warehouseId).session(session).lean();
+    if (!targetWarehouse) {
+      await session.abortTransaction();
+      return res.status(404).json({
+        success: false,
+        message: 'Selected Warehouse not found'
+      });
+    }
 
     // Support both single poId and multi poIds, but never claim the same PO twice.
     const requestedPoIds = Array.isArray(poIds) && poIds.length > 0 ? poIds : [poId];
@@ -346,28 +368,31 @@ export const createGRN = async (req, res) => {
     if (excessLines.length > 0) {
       const excessPONumber = await generatePONumber(req.dbConnection);
       const excessSubtotal = excessLines.reduce((s, l) => s + l.total, 0);
-      const excessApprovedAt = new Date();
+      const excessCreatedAt = new Date();
+      const isSuperAdmin = req.user?.role === 'super_admin' || req.user?.isSuperAdmin === true;
       const excessPO = new PurchaseOrder({
         poNumber: excessPONumber,
         supplierId: primaryPO.supplierId._id,
         warehouseId,
         orderDate: new Date(),
         expectedDate: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
-        status: 'Approved',
-        approvedAt: excessApprovedAt,
-        approvedBy: req.user._id,
+        status: isSuperAdmin ? 'Approved' : 'Draft',
+        approvedAt: isSuperAdmin ? excessCreatedAt : null,
+        approvedBy: isSuperAdmin ? req.user._id : null,
         convertedToGRNId: grnId,
-        convertedAt: excessApprovedAt,
+        convertedAt: excessCreatedAt,
         statusHistory: [{
           fromStatus: 'Draft',
-          toStatus: 'Approved',
-          changedAt: excessApprovedAt,
+          toStatus: isSuperAdmin ? 'Approved' : 'Draft',
+          changedAt: excessCreatedAt,
           changedBy: req.user._id,
-          reason: 'Auto-approved for excess quantities recorded by this GRN'
+          reason: isSuperAdmin
+            ? 'Auto-approved by Super Admin for excess quantities recorded by this GRN'
+            : 'Auto-created as Draft for excess quantities; requires Super Admin approval before GRN inspection'
         }],
         isAutoCreated: true,
         autoCreatedReason: 'excess',
-        expirationDate: null, // No expiration for approved excess POs — already used in GRN
+        expirationDate: null,
         paymentTermsDays: primaryPO.paymentTermsDays,
         billingAddress: primaryPO.billingAddress,
         shippingAddress: primaryPO.shippingAddress,
@@ -549,27 +574,59 @@ export const inspectGRN = async (req, res) => {
       return res.status(400).json({ success: false, message: `GRN is already ${grn.status}. Only Draft GRNs can be inspected.` });
     }
 
+    await assertPeriodOpen(req.dbConnection, grn.grnDate || Date.now(), 'GRN inspection');
+
+    // Prevent non-super-admin from posting stock for unapproved excess POs
+    const isSuperAdmin = req.user?.role === 'super_admin' || req.user?.isSuperAdmin === true;
+    const linkedPOs = await PurchaseOrder.find({ _id: { $in: grn.poIds || [grn.poId] } }).session(session);
+    for (const linkedPO of linkedPOs) {
+      if (linkedPO.isAutoCreated && linkedPO.autoCreatedReason === 'excess' && linkedPO.status === 'Draft') {
+        if (!isSuperAdmin) {
+          await session.abortTransaction();
+          return res.status(403).json({
+            success: false,
+            code: 'EXCESS_PO_APPROVAL_REQUIRED',
+            message: `Excess quantity PO ${linkedPO.poNumber} requires Super Admin approval before this GRN can be inspected.`
+          });
+        }
+        linkedPO.status = 'Approved';
+        linkedPO.approvedBy = req.user._id;
+        linkedPO.approvedAt = new Date();
+        linkedPO.statusHistory.push({
+          fromStatus: 'Draft',
+          toStatus: 'Approved',
+          changedAt: linkedPO.approvedAt,
+          changedBy: req.user._id,
+          reason: `Approved by Super Admin during inspection of GRN ${grn.grnNo}`
+        });
+        await linkedPO.save({ session });
+      }
+    }
+
     // Check for shortage items (PO Qty > Received Qty) and handle
     // Collect all shortage items into ONE draft PO (if user wants)
     const autoCreatedPOs = [...(grn.autoCreatedPOs || [])];
     const shortageLines = [];
+    const actionsList = Array.isArray(shortageActions) ? [...shortageActions] : [];
+    const usedActionIndices = new Set();
+    const resolvedActionByLine = new Map();
 
-    for (const item of grn.items) {
+    for (let idx = 0; idx < grn.items.length; idx++) {
+      const item = grn.items[idx];
       const shortageFromPO = item.poQuantity - item.receivedQuantity;
       if (shortageFromPO > 0) {
-        // Match by productId + sourcePOId to handle same product from multiple POs
         const pidStr = item.productId.toString();
         const spoStr = item.sourcePOId ? item.sourcePOId.toString() : null;
-        const action = shortageActions?.find(a => {
-          if (a.productId !== pidStr) return false;
-          // If sourcePOId is provided, match both; otherwise match productId only
+        const actionIdx = actionsList.findIndex((a, aIdx) => {
+          if (usedActionIndices.has(aIdx) || a?.productId !== pidStr) return false;
           if (a.sourcePOId && spoStr) return a.sourcePOId === spoStr;
           return true;
         });
+        const action = actionIdx > -1 ? actionsList[actionIdx] : null;
+        if (actionIdx > -1) usedActionIndices.add(actionIdx);
+        resolvedActionByLine.set(idx, action?.action || 'end');
+
         if (action && action.action === 'createPO') {
-          // Remove matched action to prevent duplicate matching for same productId
-          const actionIdx = shortageActions.indexOf(action);
-          if (actionIdx > -1) shortageActions.splice(actionIdx, 1);
           shortageLines.push({
             productId: item.productId,
             quantity: shortageFromPO,
@@ -631,18 +688,10 @@ export const inspectGRN = async (req, res) => {
     // - Shortage exists + user chose "end" (no PO created) → Partially Received
     // - Shortage exists + user created PO → Received (shortage will be fulfilled by new PO)
     // - No shortage → Received
-    const hasUnresolvedShortage = grn.items.some(item => {
+    const hasUnresolvedShortage = grn.items.some((item, idx) => {
       const shortage = item.poQuantity - item.receivedQuantity;
       if (shortage <= 0) return false;
-      const pidStr = item.productId.toString();
-      const spoStr = item.sourcePOId ? item.sourcePOId.toString() : null;
-      // Check if this item was explicitly marked as "end" (or no action = default end)
-      const action = req.body.shortageActions?.find(a => {
-        if (a.productId !== pidStr) return false;
-        if (a.sourcePOId && spoStr) return a.sourcePOId === spoStr;
-        return true;
-      });
-      return !action || action.action === 'end';
+      return resolvedActionByLine.get(idx) !== 'createPO';
     });
     const finalStatus = hasUnresolvedShortage ? 'Partially Received' : 'Received';
 
@@ -1129,10 +1178,13 @@ export const updateGRN = async (req, res) => {
       });
     }
 
-    // Keep source identity and supplier server-controlled during Draft edits.
+    // Keep source identity, warehouse, and supplier server-controlled during Draft edits.
     delete updateData.poId;
     delete updateData.poIds;
     delete updateData.supplierId;
+    delete updateData.warehouseId;
+
+    await assertPeriodOpen(req.dbConnection, updateData.grnDate || existingGRN.grnDate || Date.now(), 'GRN edit');
 
     // Keep status as Draft — stock is NOT updated on edit (only on inspection)
     updateData.status = 'Draft';
@@ -1148,6 +1200,7 @@ export const updateGRN = async (req, res) => {
 
     // Recalculate totalAmount if items are updated
     if (updateData.items && Array.isArray(updateData.items)) {
+      validateGRNQuantities(updateData.items);
       const currentSourceIdSet = new Set(currentSourceIds);
       const invalidSourceItem = updateData.items.find((item) => (
         item.sourcePOId && !currentSourceIdSet.has(item.sourcePOId.toString())
@@ -1258,6 +1311,8 @@ export const deleteGRN = async (req, res) => {
       });
     }
 
+    await assertPeriodOpen(req.dbConnection, grn.grnDate || Date.now(), 'GRN deletion');
+
     // The predicate is repeated at mutation time so an uncoordinated legacy
     // writer still cannot delete a posted or invoiced GRN.
     const deletedGRN = await GRN.findOneAndDelete({
@@ -1273,6 +1328,13 @@ export const deleteGRN = async (req, res) => {
         message: 'GRN changed while deletion was being applied. Refresh and try again.'
       });
     }
+
+    // Remove any auto-created excess POs spawned by this deleted Draft GRN
+    await PurchaseOrder.deleteMany({
+      convertedToGRNId: grn._id,
+      isAutoCreated: true,
+      autoCreatedReason: 'excess'
+    }).session(session);
 
     const now = new Date();
     const claimedPOs = await PurchaseOrder.find({ convertedToGRNId: grn._id }).session(session);

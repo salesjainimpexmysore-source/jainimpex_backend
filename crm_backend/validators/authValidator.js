@@ -33,14 +33,22 @@ export const registerSchema = Joi.object({
     })
 });
 
-// Login validation schema
+// Login validation schema (accepts email or username in either field)
 export const loginSchema = Joi.object({
   email: Joi.string()
-    .email()
-    .required()
+    .trim()
+    .min(1)
+    .optional()
     .messages({
-      'string.email': 'Please provide a valid email address',
-      'any.required': 'Email is required'
+      'string.empty': 'Email or username is required'
+    }),
+
+  username: Joi.string()
+    .trim()
+    .min(1)
+    .optional()
+    .messages({
+      'string.empty': 'Email or username is required'
     }),
   
   password: Joi.string()
@@ -56,6 +64,8 @@ export const loginSchema = Joi.object({
       'any.required': 'Company identifier is required',
       'any.only': 'Invalid company identifier'
     })
+}).or('email', 'username').messages({
+  'object.missing': 'Email or username is required'
 });
 
 // Validation middleware factory

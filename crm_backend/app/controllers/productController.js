@@ -94,64 +94,31 @@ async function buildPermissionFilter(dealer, models) {
 
 // ── Stock calculator (reused for list + detail) ───────────────────────────────
 async function calcAvailableStock(productId, models) {
-  const { GRN, StockMovement } = models;
+  const { StockMovement } = models;
   try {
-    const grns = await GRN.find({ 'items.productId': productId }).select('warehouseId items').lean();
-
-    const warehouseStock = {};
-    grns.forEach(grn => {
-      if (!grn.warehouseId) return;
-      const wId = grn.warehouseId.toString();
-      if (!warehouseStock[wId]) warehouseStock[wId] = { total: 0, damaged: 0 };
-      grn.items.forEach(item => {
-        const itemPid = item.productId?._id ? item.productId._id.toString() : item.productId?.toString();
-        if (itemPid === productId.toString()) {
-          warehouseStock[wId].total   += item.acceptedQuantity || 0;
-          warehouseStock[wId].damaged += item.damageQuantity   || 0;
+    // StockMovement already reflects GRN accepted quantities (excluding damage),
+    // adjustments, transfers, and confirmed Sales Order reservations (OUT).
+    // Summing IN minus OUT avoids stale balance snapshots and avoids double-deducting
+    // damaged or blocked stock.
+    const rows = await StockMovement.aggregate([
+      { $match: { productId } },
+      {
+        $group: {
+          _id: '$warehouseId',
+          netStock: {
+            $sum: {
+              $cond: [
+                { $eq: ['$type', 'IN'] },
+                '$quantity',
+                { $multiply: ['$quantity', -1] }
+              ]
+            }
+          }
         }
-      });
-    });
-
-    const warehouseIds = Object.keys(warehouseStock);
-    if (warehouseIds.length === 0) return 0;
-
-    const allMovements = await StockMovement.find({
-      productId,
-      warehouseId: { $in: warehouseIds }
-    }).lean();
-
-    const byWarehouse = {};
-    allMovements.forEach(m => {
-      const wId = m.warehouseId.toString();
-      if (!byWarehouse[wId]) byWarehouse[wId] = [];
-      byWarehouse[wId].push(m);
-    });
-
-    let total = 0;
-    for (const wId of warehouseIds) {
-      const movements = byWarehouse[wId] || [];
-      let currentStock = warehouseStock[wId].total;
-
-      if (movements.length > 0) {
-        const sorted = movements.sort((a, b) =>
-          new Date(b.date || b.createdAt) - new Date(a.date || a.createdAt)
-        );
-        currentStock = sorted[0]?.balance || 0;
       }
+    ]);
 
-      // Blocked stock
-      let blocked = 0;
-      movements.forEach(m => {
-        if (m.type === 'OUT' && m.referenceType === 'SALE' && m.remarks?.includes('Stock Blocked'))
-          blocked += m.quantity || 0;
-        if (m.type === 'IN'  && m.referenceType === 'SALE' && m.remarks?.includes('Stock Unblocked'))
-          blocked -= m.quantity || 0;
-      });
-      blocked = Math.max(0, blocked);
-
-      const net = currentStock - warehouseStock[wId].damaged - blocked;
-      if (net > 0) total += net;
-    }
+    const total = rows.reduce((sum, row) => sum + Math.max(0, Number(row.netStock || 0)), 0);
     return Math.max(0, Math.round(total));
   } catch {
     return 0;

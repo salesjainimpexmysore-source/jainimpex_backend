@@ -1,4 +1,5 @@
 // controllers/authController.js
+import crypto from 'crypto';
 import { getCompanyConnection } from '../config/multiDatabase.js';
 import { userSchema } from '../models/User.js';
 import { generateToken } from '../utils/jwtUtils.js';
@@ -11,7 +12,8 @@ export const login = async (req, res) => {
     console.log('🔐 Login request received');
     console.log('🔐 Request body:', JSON.stringify(req.body, null, 2));
     
-    const { email, password, company } = req.body;
+    const { email, username, password, company } = req.body;
+    const loginIdentifier = (email || username || '').trim();
 
     console.log('🔐 Extracted values:');
     console.log('   Email:', email);
@@ -40,7 +42,7 @@ export const login = async (req, res) => {
     // otherwise as a username. Usernames can never contain "@", so the two never
     // overlap — this removes the email-vs-username ambiguity. A case-insensitive
     // exact match is used so "Admin@x.com" and "admin@x.com" resolve the same.
-    const loginId = (email || '').trim();
+    const loginId = loginIdentifier;
     const escLogin = loginId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const idRegex = new RegExp(`^${escLogin}$`, 'i');
     const lookupField = loginId.includes('@') ? { email: idRegex } : { username: idRegex };
@@ -92,11 +94,14 @@ export const login = async (req, res) => {
       });
     }
 
-    // Update last login
-    await user.updateLastLogin();
+    // Generate a unique sessionId for single-session enforcement and update lastLogin
+    const sessionId = crypto.randomUUID();
+    user.activeSessionId = sessionId;
+    user.lastLogin = new Date();
+    await user.save();
 
-    // Generate token with company information
-    const token = generateToken(user._id, company);
+    // Generate token with company and session information
+    const token = generateToken(user._id, company, sessionId);
 
     // Set HTTP-only cookie
     setAuthCookie(res, token);
@@ -180,7 +185,12 @@ export const getCurrentUser = async (req, res) => {
 // Logout route - Clear cookie
 export const logout = async (req, res) => {
   try {
-    // Log logout activity
+    // Clear active session and log logout activity
+    if (req.user && req.dbConnection) {
+      const User = req.dbConnection.models.User || req.dbConnection.model('User', userSchema);
+      await User.findByIdAndUpdate(req.user._id, { activeSessionId: null });
+    }
+
     if (req.user) {
       await logAuthActivity(req.user, 'LOGOUT', {
         ipAddress: req.ip || req.connection.remoteAddress,

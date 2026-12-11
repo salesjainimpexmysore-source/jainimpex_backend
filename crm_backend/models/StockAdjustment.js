@@ -90,8 +90,8 @@ const stockAdjustmentSchema = new mongoose.Schema({
   },
   status: {
     type: String,
-    enum: ['Draft', 'Completed', 'Cancelled'],
-    default: 'Completed'
+    enum: ['Draft', 'Pending', 'Completed', 'Rejected', 'Cancelled'],
+    default: 'Pending'
   },
   // Stable client request identity used to return the original adjustment when
   // an HTTP retry follows an ambiguous timeout.
@@ -117,6 +117,17 @@ const stockAdjustmentSchema = new mongoose.Schema({
   },
   approvedAt: {
     type: Date
+  },
+  rejectedBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User'
+  },
+  rejectedAt: {
+    type: Date
+  },
+  rejectionReason: {
+    type: String,
+    default: ''
   }
 }, {
   timestamps: true
@@ -139,10 +150,11 @@ stockAdjustmentSchema.pre('save', async function(next) {
       const month = String(date.getMonth() + 1).padStart(2, '0');
       const day = String(date.getDate()).padStart(2, '0');
       
-      // Find the last adjustment for today
+      // Find the last adjustment for today (use active session if in a transaction)
+      const session = this.$session?.();
       const lastAdjustment = await this.constructor.findOne({
         adjustmentNo: { $regex: `^ADJ-${year}${month}${day}-` }
-      }).sort({ adjustmentNo: -1 });
+      }).sort({ adjustmentNo: -1 }).session(session || null);
       
       let sequence = 1;
       if (lastAdjustment && lastAdjustment.adjustmentNo) {

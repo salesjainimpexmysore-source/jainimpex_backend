@@ -1296,7 +1296,17 @@ export const getPriceList = async (req, res) => {
       brand,
       category,
       subcategory,
+      sortBy = "name_asc",
     } = req.query;
+
+    const SORT_MAP = {
+      name_asc: { itemName: 1 },
+      name_desc: { itemName: -1 },
+      mrp_asc: { mrp: 1, itemName: 1 },
+      mrp_desc: { mrp: -1, itemName: 1 },
+      code_asc: { productCode: 1, itemName: 1 },
+    };
+    const sortSpec = SORT_MAP[sortBy] || { itemName: 1 };
 
     const filter = {};
 
@@ -1321,12 +1331,18 @@ export const getPriceList = async (req, res) => {
 
     const total = await Product.countDocuments(filter);
 
-    const products = await Product.find(filter)
+    let productsQuery = Product.find(filter)
       .select("productCode itemName internalRate mrp gst unitPrice rateSlabs brand category subcategory")
       .populate("brand", "name")
       .populate("category", "name")
-      .populate("subcategory", "name")
-      .sort({ itemName: 1 })
+      .populate("subcategory", "name");
+
+    if (sortBy === "name_asc" || sortBy === "name_desc" || !SORT_MAP[sortBy]) {
+      productsQuery = productsQuery.collation({ locale: "en", strength: 1, alternate: "shifted" });
+    }
+
+    const products = await productsQuery
+      .sort(sortSpec)
       .limit(parseInt(limit))
       .skip((parseInt(page) - 1) * parseInt(limit))
       .lean();

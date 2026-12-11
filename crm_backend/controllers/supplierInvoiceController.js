@@ -12,6 +12,11 @@ import { serviceChargeMasterSchema } from "../models/ServiceChargeMaster.js";
 import schemeService from "../services/schemeService.js";
 import mongoose from "mongoose";
 
+import {
+  createSupplierInvoiceEntry,
+  reverseSupplierInvoiceEntry
+} from "../services/accountingService.js";
+
 const getModels = (dbConnection) => {
   return {
     SupplierInvoice: dbConnection.models.SupplierInvoice || dbConnection.model('SupplierInvoice', supplierInvoiceSchema),
@@ -27,6 +32,140 @@ const getModels = (dbConnection) => {
     // otherwise a fresh connection throws MissingSchemaError -> 500.
     ServiceChargeMaster: dbConnection.models.ServiceChargeMaster || dbConnection.model('ServiceChargeMaster', serviceChargeMasterSchema)
   };
+};
+
+const deriveUnlockedGrnStatus = (grnDoc) => {
+  const hasUnresolvedShortage = (grnDoc?.items || []).some(
+    (item) => Number(item.poQuantity || 0) > Number(item.receivedQuantity || 0)
+  );
+  return hasUnresolvedShortage ? 'Partially Received' : 'Received';
+};
+
+const unlockGrnFromInvoice = async (GRN, grnId, session = null) => {
+  if (!grnId) return;
+  let query = GRN.findById(grnId);
+  if (session) query = query.session(session);
+  const grnDoc = await query;
+  if (!grnDoc) return;
+  grnDoc.isInvoiceCreated = false;
+  grnDoc.supplierInvoiceId = null;
+  grnDoc.invoiceCreatedAt = null;
+  grnDoc.status = deriveUnlockedGrnStatus(grnDoc);
+  (grnDoc.items || []).forEach((item) => {
+    item.supplierCostPerUnit = null;
+  });
+  await grnDoc.save(session ? { session } : undefined);
+};
+
+const applySupplierInvoiceApprovalEffects = async (supplierInvoice, dbConnection, userId, { session = null } = {}) => {
+  const { SupplierLedger, Supplier, Product } = getModels(dbConnection);
+
+  // 1. Journal entry (idempotent via postingKey)
+  await createSupplierInvoiceEntry(supplierInvoice, dbConnection, userId, { session });
+
+  // 2. Supplier ledger entry (idempotent per invoice)
+  const existingEntryQuery = SupplierLedger.findOne({
+    invoice: supplierInvoice._id,
+    transactionType: "Invoice"
+  });
+  if (session) existingEntryQuery.session(session);
+  const existingEntry = await existingEntryQuery;
+
+  if (!existingEntry) {
+    const supplierId = supplierInvoice.supplier?._id || supplierInvoice.supplier;
+    const supplierQuery = Supplier.findById(supplierId);
+    if (session) supplierQuery.session(session);
+    const supplier = await supplierQuery;
+
+    const ledgerAmount = Number(supplierInvoice.supplierBilledTotal || supplierInvoice.totalAmount || 0);
+    const lastEntryQuery = SupplierLedger.findOne(
+      { supplier: supplierId },
+      {},
+      { sort: { createdAt: -1 } }
+    );
+    if (session) lastEntryQuery.session(session);
+    const lastEntry = await lastEntryQuery;
+    const previousBalance = lastEntry ? lastEntry.runningBalance : 0;
+
+    const ledgerEntry = new SupplierLedger({
+      supplier: supplierId,
+      supplierName: supplier?.name || supplierInvoice.supplierName,
+      supplierCode: supplier?.code || supplierInvoice.supplierCode,
+      entryDate: supplierInvoice.invoiceDate || new Date(),
+      transactionType: "Invoice",
+      invoice: supplierInvoice._id,
+      invoiceNumber: supplierInvoice.invoiceNumber,
+      invoiceValue: ledgerAmount,
+      debitAmount: ledgerAmount,
+      creditAmount: 0,
+      runningBalance: previousBalance + ledgerAmount,
+      description: `Purchase Invoice ${supplierInvoice.invoiceNumber} approved`,
+      creditDays: supplierInvoice.creditDays || 0,
+      dueDate: supplierInvoice.dueDate,
+      createdBy: userId
+    });
+    await ledgerEntry.save(session ? { session } : undefined);
+  }
+
+  // 3. Purchase schemes (advisory)
+  try {
+    const productIds = (supplierInvoice.items || [])
+      .map((item) => item.product?._id || item.product)
+      .filter(Boolean);
+    const productsQuery = productIds.length > 0
+      ? Product.find({ _id: { $in: productIds } }).select("brand category subcategory").lean()
+      : null;
+    if (productsQuery && session) productsQuery.session(session);
+    const products = productsQuery ? await productsQuery : [];
+
+    const scopeByProduct = new Map(
+      products.map((product) => [
+        String(product._id),
+        { brand: product.brand, category: product.category, subcategory: product.subcategory }
+      ])
+    );
+
+    const schemeItems = (supplierInvoice.items || []).map((item) => {
+      const pid = item.product?._id || item.product;
+      return {
+        productId: pid,
+        quantity: item.quantity,
+        unitPrice: item.unitPrice,
+        totalPrice: item.totalPrice,
+        ...(scopeByProduct.get(String(pid)) || {})
+      };
+    });
+
+    const schemeResult = await schemeService.checkAndApplyPurchaseSchemes(
+      dbConnection,
+      { items: schemeItems, at: supplierInvoice.invoiceDate || new Date() }
+    );
+
+    supplierInvoice.purchaseSchemeBenefits = {
+      appliedAt: schemeResult.schemes.length > 0 ? new Date() : null,
+      schemes: schemeResult.schemes.map((row) => ({
+        schemeId: row.schemeId,
+        schemeCode: row.schemeCode,
+        schemeName: row.schemeName,
+        slabSeq: row.slabSeq,
+        slabLabel: row.slabLabel,
+        basis: row.basis,
+        measuredValue: row.measuredValue,
+        points: row.points,
+        extraQuantity: row.extraQuantity,
+        discountAmount: row.discountAmount,
+        cashbackAmount: row.cashbackAmount,
+        description: row.description
+      })),
+      totalPoints: schemeResult.totalPoints,
+      totalExtraQuantity: schemeResult.totalExtraQuantity,
+      totalDiscountAmount: schemeResult.totalDiscountAmount,
+      totalCashbackAmount: schemeResult.totalCashbackAmount
+    };
+    await supplierInvoice.save(session ? { session } : undefined);
+  } catch (schemeError) {
+    console.error("⚠️ Purchase scheme auto-apply failed (non-critical):", schemeError.message);
+  }
 };
 
 // @desc    Get all supplier invoices
@@ -203,6 +342,15 @@ export const createSupplierInvoice = async (req, res) => {
       });
     }
 
+    if (["Draft", "Cancelled"].includes(grn.status)) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot create Supplier Invoice for a ${grn.status} GRN. Inspect/receive the GRN first.`
+      });
+    }
+
+    await assertPeriodOpen(req.dbConnection, invoiceDate || Date.now(), 'supplier invoice');
+
     // Validate supplier exists
     const supplier = await Supplier.findById(supplierId);
     if (!supplier) {
@@ -212,13 +360,24 @@ export const createSupplierInvoice = async (req, res) => {
       });
     }
 
-    // Check if invoice already exists for this GRN
-    const existingInvoice = await SupplierInvoice.findOne({ grn: grnId });
+    // Check if an active (non-cancelled) invoice already exists for this GRN
+    const existingInvoice = await SupplierInvoice.findOne({
+      grn: grnId,
+      status: { $ne: "Cancelled" }
+    });
     if (existingInvoice) {
       return res.status(400).json({
         success: false,
-        message: "Invoice already exists for this GRN"
+        message: `Invoice ${existingInvoice.invoiceNumber} already exists for this GRN`
       });
+    }
+
+    // Build max allowed billable qty per product from GRN
+    const grnMaxByProduct = new Map();
+    for (const gi of grn.items || []) {
+      const pid = String(gi.productId?._id || gi.productId);
+      const allowed = Math.max(Number(gi.acceptedQuantity || 0), Number(gi.companyBillQuantity || 0));
+      grnMaxByProduct.set(pid, (grnMaxByProduct.get(pid) || 0) + allowed);
     }
 
     // Process invoice items - use data from frontend if provided, otherwise calculate from GRN
@@ -229,12 +388,40 @@ export const createSupplierInvoice = async (req, res) => {
     let calculatedTotalFloatingDiscount = 0;
 
     if (items && items.length > 0) {
+      const requestedByProduct = new Map();
+      for (const item of items) {
+        const pid = String(item.productId || item.product || '');
+        const qty = Number(item.quantity || 0);
+        if (!pid || !grnMaxByProduct.has(pid)) {
+          return res.status(400).json({
+            success: false,
+            message: `Product ${item.productName || pid} is not part of GRN ${grn.grnNo}`
+          });
+        }
+        if (!Number.isFinite(qty) || qty < 0) {
+          return res.status(400).json({
+            success: false,
+            message: `Invalid quantity for product ${item.productName || pid}`
+          });
+        }
+        requestedByProduct.set(pid, (requestedByProduct.get(pid) || 0) + qty);
+      }
+      for (const [pid, reqQty] of requestedByProduct.entries()) {
+        const maxQty = grnMaxByProduct.get(pid) || 0;
+        if (reqQty > maxQty) {
+          return res.status(400).json({
+            success: false,
+            message: `Invoice quantity (${reqQty}) exceeds GRN quantity (${maxQty}) for product ${pid}`
+          });
+        }
+      }
+
       // Use items with discount data from frontend
       console.log("Using items with discount data from frontend");
       invoiceItems = items.map(item => {
         // Recalculate item totals on backend
-        const quantity = item.quantity || 0;
-        const unitPrice = item.unitPrice || 0;
+        const quantity = Number(item.quantity || 0);
+        const unitPrice = Number(item.unitPrice || 0);
         const baseAmount = quantity * unitPrice; // MRP × qty (GST inclusive)
         
         const directDiscountAmount = item.purchaseDiscount?.directDiscountAmount || 0;
@@ -254,7 +441,7 @@ export const createSupplierInvoice = async (req, res) => {
         calculatedTotalGst += gstAmount;
         
         return {
-          product: item.productId,
+          product: item.productId || item.product,
           productCode: item.productCode,
           productName: item.productName,
           HSNCode: item.HSNCode,
@@ -279,8 +466,8 @@ export const createSupplierInvoice = async (req, res) => {
           discountAmount: item.discountAmount || 0,
           subtotal: baseAmount, // Raw qty × MRP (before any discount)
           totalPrice: afterAllDiscounts, // Final amount after all discounts
-          warehouse: item.warehouseId,
-          warehouseName: item.warehouseName,
+          warehouse: item.warehouseId || item.warehouse || grn.warehouseId?._id || grn.warehouseId,
+          warehouseName: item.warehouseName || grn.warehouseId?.name || '',
           // Comparison fields
           billQuantity: item.billQuantity || quantity,
           supplierPrice: item.supplierPrice || null,
@@ -505,45 +692,12 @@ export const createSupplierInvoice = async (req, res) => {
 
     console.log(`GRN ${grn.grnNo} marked as invoiced and locked for editing`);
 
-    // Create supplier ledger entry if invoice is created directly as "Approved"
+    // Apply approval side-effects (JournalVoucher, SupplierLedger, PurchaseSchemes) if created directly as Approved
     if (supplierInvoice.status === "Approved") {
-      try {
-        const existingEntry = await SupplierLedger.findOne({ invoice: supplierInvoice._id });
-        if (!existingEntry) {
-          const lastEntry = await SupplierLedger.findOne(
-            { supplier: supplierId },
-            {},
-            { sort: { 'createdAt': -1 } }
-          );
-          let previousBalance = lastEntry ? lastEntry.runningBalance : 0;
-          
-          // Use supplier's actual billed amount if available, else fall back to our calculated total
-          const ledgerAmount = supplierInvoice.supplierBilledTotal || totalAmount;
-          
-          const ledgerEntry = new SupplierLedger({
-            supplier: supplierId,
-            supplierName: supplier.name,
-            supplierCode: supplier.code,
-            entryDate: supplierInvoice.invoiceDate,
-            transactionType: "Invoice",
-            invoice: supplierInvoice._id,
-            invoiceNumber: supplierInvoice.invoiceNumber,
-            invoiceValue: ledgerAmount,
-            debitAmount: ledgerAmount,
-            creditAmount: 0,
-            runningBalance: previousBalance + ledgerAmount,
-            description: `Purchase Invoice ${supplierInvoice.invoiceNumber} approved`,
-            creditDays: supplierInvoice.creditDays || 0,
-            dueDate: supplierInvoice.dueDate,
-            createdBy: req.user._id
-          });
-          
-          await ledgerEntry.save();
-          console.log(`✅ Created supplier ledger entry on create-as-approved: ${supplierInvoice.invoiceNumber}, Amount: ₹${ledgerAmount}`);
-        }
-      } catch (ledgerError) {
-        console.error("⚠️ Error creating ledger entry on create-as-approved:", ledgerError.message);
-      }
+      supplierInvoice.approvedBy = req.user._id;
+      supplierInvoice.approvedAt = new Date();
+      await supplierInvoice.save();
+      await applySupplierInvoiceApprovalEffects(supplierInvoice, req.dbConnection, req.user._id);
     }
 
     // Populate the created invoice for response
@@ -561,6 +715,7 @@ export const createSupplierInvoice = async (req, res) => {
       supplierInvoice: populatedInvoice
     });
   } catch (error) {
+    if (handlePeriodLockError(error, res)) return;
     console.error("Create Supplier Invoice Error:", error);
     
     // Handle duplicate invoice number error
@@ -640,14 +795,59 @@ export const updateSupplierInvoice = async (req, res) => {
       }
     }
 
-    // Process items if provided (map frontend field names to schema field names)
-    let updateData = { ...req.body };
-    if (updateData.items && updateData.items.length > 0) {
-      updateData.items = updateData.items.map(item => {
-        const quantity = item.quantity || 0;
-        const unitPrice = item.unitPrice || 0;
+    // Whitelist editable fields and save via Mongoose document so pre('save') runs consistently
+    const previousStatus = supplierInvoice.status;
+    if (req.body.invoiceDate) supplierInvoice.invoiceDate = req.body.invoiceDate;
+    if (req.body.creditDays !== undefined && req.body.creditDays !== null && req.body.creditDays !== '') {
+      const parsedCd = Number(req.body.creditDays);
+      if (Number.isFinite(parsedCd) && parsedCd >= 0) {
+        supplierInvoice.creditDays = Math.trunc(parsedCd);
+      }
+    }
+    if (req.body.remarks !== undefined) supplierInvoice.remarks = req.body.remarks;
+    if (req.body.supplierBilledTotal !== undefined) supplierInvoice.supplierBilledTotal = req.body.supplierBilledTotal;
+    if (req.body.purchaseDiscountSummary !== undefined) supplierInvoice.purchaseDiscountSummary = req.body.purchaseDiscountSummary;
+
+    if (Array.isArray(req.body.items) && req.body.items.length > 0) {
+      const { GRN } = getModels(req.dbConnection);
+      const linkedGrn = supplierInvoice.grn ? await GRN.findById(supplierInvoice.grn).lean() : null;
+      if (linkedGrn) {
+        const grnMaxByProduct = new Map();
+        for (const gi of linkedGrn.items || []) {
+          const pid = String(gi.productId?._id || gi.productId);
+          const allowed = Math.max(Number(gi.acceptedQuantity || 0), Number(gi.companyBillQuantity || 0));
+          grnMaxByProduct.set(pid, (grnMaxByProduct.get(pid) || 0) + allowed);
+        }
+        const reqByProduct = new Map();
+        for (const item of req.body.items) {
+          const pid = String(item.productId || item.product?._id || item.product || '');
+          const qty = Number(item.quantity || 0);
+          if (!pid || !grnMaxByProduct.has(pid)) {
+            return res.status(400).json({
+              success: false,
+              message: `Product ${item.productName || pid} is not part of linked GRN`
+            });
+          }
+          if (!Number.isFinite(qty) || qty < 0) {
+            return res.status(400).json({ success: false, message: 'Invalid item quantity' });
+          }
+          reqByProduct.set(pid, (reqByProduct.get(pid) || 0) + qty);
+        }
+        for (const [pid, reqQty] of reqByProduct.entries()) {
+          if (reqQty > (grnMaxByProduct.get(pid) || 0)) {
+            return res.status(400).json({
+              success: false,
+              message: `Invoice quantity (${reqQty}) exceeds GRN quantity (${grnMaxByProduct.get(pid) || 0})`
+            });
+          }
+        }
+      }
+
+      supplierInvoice.items = req.body.items.map(item => {
+        const quantity = Number(item.quantity || 0);
+        const unitPrice = Number(item.unitPrice || 0);
         const baseAmount = quantity * unitPrice;
-        
+
         const directDiscountAmount = item.purchaseDiscount?.directDiscountAmount || 0;
         const supplierExtraDiscountAmount = item.purchaseDiscount?.supplierExtraDiscountAmount || 0;
         const floatingDiscountAmount = item.purchaseDiscount?.floatingDiscountAmount || 0;
@@ -657,22 +857,21 @@ export const updateSupplierInvoice = async (req, res) => {
         const gstAmount = gstPercentage > 0 ? afterAllDiscounts - afterAllDiscounts / (1 + gstPercentage / 100) : 0;
 
         return {
-          product: item.productId || item.product,
+          product: item.productId || item.product?._id || item.product,
           productCode: item.productCode,
           productName: item.productName,
           HSNCode: item.HSNCode,
-          quantity: quantity,
-          unitPrice: unitPrice,
+          quantity,
+          unitPrice,
           gst: gstPercentage,
-          gstAmount: gstAmount,
+          gstAmount,
           purchaseDiscount: item.purchaseDiscount || {},
           discountPercentage: item.discountPercentage || 0,
-          discountAmount: item.discountAmount || 0,
+          discountAmount: item.discountAmount || totalDiscountAmount,
           subtotal: baseAmount,
           totalPrice: afterAllDiscounts,
-          warehouse: item.warehouseId || item.warehouse,
+          warehouse: item.warehouseId || item.warehouse || linkedGrn?.warehouseId,
           warehouseName: item.warehouseName,
-          // Comparison fields (preserve from frontend)
           billQuantity: item.billQuantity || quantity,
           supplierPrice: item.supplierPrice || null,
           supplierBillAmount: item.supplierBillAmount || null,
@@ -691,120 +890,38 @@ export const updateSupplierInvoice = async (req, res) => {
           supplierDiscountInclGst: item.supplierDiscountInclGst || null
         };
       });
-      
-      // Recalculate totals from items
-      const calculatedSubtotal = updateData.items.reduce((sum, item) => sum + (item.quantity * item.unitPrice), 0);
-      const calculatedTotalDiscount = updateData.items.reduce((sum, item) => {
-        const pd = item.purchaseDiscount || {};
-        return sum + (pd.directDiscountAmount || 0) + (pd.supplierExtraDiscountAmount || 0) + (pd.floatingDiscountAmount || 0);
-      }, 0);
-      const calculatedTotalGst = updateData.items.reduce((sum, item) => sum + (item.gstAmount || 0), 0);
-      
-      updateData.subtotal = calculatedSubtotal;
-      updateData.totalDiscount = calculatedTotalDiscount;
-      updateData.totalGst = calculatedTotalGst;
-      updateData.totalAmount = calculatedSubtotal - calculatedTotalDiscount;
-      updateData.grandTotal = calculatedSubtotal - calculatedTotalDiscount;
     }
 
-    // Service charges: normalize rows, recompute their totals, and roll them into the grand total.
-    // findByIdAndUpdate bypasses the model's pre-save hook, so this must be done explicitly here.
     if (Object.prototype.hasOwnProperty.call(req.body, "serviceCharges")) {
-      updateData.serviceCharges = normalizeServiceCharges(req.body.serviceCharges);
-      updateData.serviceChargesSubtotal = updateData.serviceCharges.reduce((sum, c) => sum + (c.amount || 0), 0);
-      updateData.serviceChargesTax = updateData.serviceCharges.reduce((sum, c) => sum + (c.taxAmount || 0), 0);
-      updateData.serviceChargesTotal = updateData.serviceCharges.reduce((sum, c) => sum + (c.totalAmount || 0), 0);
+      supplierInvoice.serviceCharges = normalizeServiceCharges(req.body.serviceCharges);
+    }
 
-      if (updateData.items && updateData.items.length > 0) {
-        updateData.totalAmount = (updateData.totalAmount || 0) + updateData.serviceChargesTotal;
-        updateData.grandTotal = (updateData.grandTotal || 0) + updateData.serviceChargesTotal;
+    if (status) {
+      supplierInvoice.status = status;
+      if (status === "Approved") {
+        supplierInvoice.approvedBy = req.user._id;
+        supplierInvoice.approvedAt = new Date();
       }
     }
 
-    // Update the supplier invoice
-    const updatedInvoice = await SupplierInvoice.findByIdAndUpdate(
-      id,
-      updateData,
-      { 
-        new: true, 
-        runValidators: true 
-      }
-    )
+    await supplierInvoice.save();
+
+    if (status === "Cancelled" && previousStatus !== "Cancelled") {
+      const { GRN } = getModels(req.dbConnection);
+      await unlockGrnFromInvoice(GRN, supplierInvoice.grn);
+    }
+
+    if (supplierInvoice.status === "Approved" && previousStatus !== "Approved") {
+      await applySupplierInvoiceApprovalEffects(supplierInvoice, req.dbConnection, req.user._id);
+    }
+
+    const updatedInvoice = await SupplierInvoice.findById(id)
       .populate("supplier")
       .populate("grn")
       .populate("purchaseOrder")
       .populate("items.product")
       .populate("items.warehouse", "name")
       .populate("createdBy", "name email");
-
-    // Create ledger entry if status changed to Approved
-    if (updateData.status === "Approved" && supplierInvoice.status !== "Approved") {
-      try {
-        const { SupplierLedger, Supplier } = getModels(req.dbConnection);
-        const supplierId = updatedInvoice.supplier?._id || supplierInvoice.supplier;
-        const supplier = await Supplier.findById(supplierId);
-        
-        // Check if ledger entry already exists
-        const existingEntry = await SupplierLedger.findOne({ invoice: id });
-        if (!existingEntry) {
-          // Use supplier's actual billed amount if available, else fall back to calculated total
-          let ledgerAmount = updatedInvoice.supplierBilledTotal || supplierInvoice.supplierBilledTotal;
-          
-          if (!ledgerAmount) {
-            // Fallback: calculate from items
-            ledgerAmount = updatedInvoice.totalAmount || supplierInvoice.totalAmount;
-            if (updatedInvoice.items && updatedInvoice.items.length > 0) {
-              let subtotal = 0;
-              let totalDiscount = 0;
-              updatedInvoice.items.forEach(item => {
-                const sub = (item.quantity || 0) * (item.unitPrice || 0);
-                subtotal += sub;
-                const directPct = item.purchaseDiscount?.directDiscountPercentage || 0;
-                const extraPct = item.purchaseDiscount?.supplierExtraDiscountPercentage || 0;
-                const floatingPct = item.purchaseDiscount?.floatingDiscountPercentage || 0;
-                const directAmt = (sub * directPct) / 100;
-                const afterDir = sub - directAmt;
-                const extraAmt = (afterDir * extraPct) / 100;
-                const afterExt = afterDir - extraAmt;
-                const floatingAmt = (afterExt * floatingPct) / 100;
-                totalDiscount += directAmt + extraAmt + floatingAmt;
-              });
-              ledgerAmount = subtotal - totalDiscount;
-            }
-          }
-          
-          const lastEntry = await SupplierLedger.findOne(
-            { supplier: supplierId },
-            {},
-            { sort: { 'createdAt': -1 } }
-          );
-          let previousBalance = lastEntry ? lastEntry.runningBalance : 0;
-          
-          const ledgerEntry = new SupplierLedger({
-            supplier: supplierId,
-            supplierName: supplier?.name || updatedInvoice.supplierName,
-            supplierCode: supplier?.code || updatedInvoice.supplierCode,
-            entryDate: updatedInvoice.invoiceDate || new Date(),
-            transactionType: "Invoice",
-            invoice: updatedInvoice._id,
-            invoiceNumber: updatedInvoice.invoiceNumber,
-            invoiceValue: ledgerAmount,
-            debitAmount: ledgerAmount,
-            creditAmount: 0,
-            runningBalance: previousBalance + ledgerAmount,
-            description: `Purchase Invoice ${updatedInvoice.invoiceNumber} approved`,
-            creditDays: updatedInvoice.creditDays || 0,
-            dueDate: updatedInvoice.dueDate,
-            createdBy: req.user._id
-          });
-          
-          await ledgerEntry.save();
-          console.log(`✅ Created supplier ledger entry on update-approval: ${updatedInvoice.invoiceNumber}, Amount: ₹${ledgerAmount}`);
-        }
-      } catch (ledgerError) {
-        console.error("⚠️ Error creating ledger entry on update-approval:", ledgerError.message);
-      }
-    }
 
     await recordUpdate(req.dbConnection, {
       entity: 'SupplierInvoice',
@@ -847,7 +964,7 @@ export const updateSupplierInvoice = async (req, res) => {
 // @access  Private
 export const updateSupplierInvoiceStatus = async (req, res) => {
   try {
-    const { SupplierInvoice, SupplierLedger, Supplier } = getModels(req.dbConnection);
+    const { SupplierInvoice, SupplierLedger, Supplier, GRN } = getModels(req.dbConnection);
     const { status, remarks } = req.body;
     const { id } = req.params;
 
@@ -860,172 +977,95 @@ export const updateSupplierInvoiceStatus = async (req, res) => {
       });
     }
 
-    // Validate status transition
-    const allowedStatuses = ["Pending", "Approved", "Paid", "Cancelled"];
-    if (!allowedStatuses.includes(status)) {
+    const previousStatus = supplierInvoice.status;
+    const validTransitions = {
+      "Draft": ["Pending", "Approved", "Cancelled"],
+      "Pending": ["Approved", "Cancelled"],
+      "Approved": ["Paid", "Cancelled"],
+      "Paid": [],
+      "Cancelled": []
+    };
+
+    if (!validTransitions[previousStatus]?.includes(status)) {
       return res.status(400).json({
         success: false,
-        message: "Invalid status update"
+        message: `Cannot change status from ${previousStatus} to ${status}`
       });
     }
 
-    // Update status and remarks
+    await assertPeriodOpen(req.dbConnection, supplierInvoice.invoiceDate || Date.now(), 'supplier invoice status update');
+
     supplierInvoice.status = status;
     if (remarks) {
       supplierInvoice.remarks = remarks;
     }
 
-    // Set approval info if status is Approved
     if (status === "Approved") {
       supplierInvoice.approvedBy = req.user._id;
       supplierInvoice.approvedAt = new Date();
     }
 
-    // Set payment date if status is Paid
     if (status === "Paid") {
       supplierInvoice.paymentDate = new Date();
       supplierInvoice.paymentStatus = "Paid";
     }
 
     await supplierInvoice.save();
-    
-    // Create automatic journal entry for accounting when approved
+
     if (status === "Approved") {
-      try {
-        const { createSupplierInvoiceEntry } = await import('../services/accountingService.js');
-        await createSupplierInvoiceEntry(supplierInvoice, req.dbConnection, req.user._id);
-      } catch (accountingError) {
-        console.error('⚠️ Failed to create automatic journal entry (non-critical):', accountingError.message);
-      }
-      
-      // Create supplier ledger entry on approval
-      try {
-        const { SupplierLedger, Supplier } = getModels(req.dbConnection);
-        const supplierId = supplierInvoice.supplier;
-        const supplier = await Supplier.findById(supplierId);
-        
-        // Check if ledger entry already exists for this invoice (avoid duplicates)
-        const existingEntry = await SupplierLedger.findOne({ invoice: supplierInvoice._id });
-        if (!existingEntry) {
-          // Use supplier's actual billed amount if available
-          let ledgerAmount = supplierInvoice.supplierBilledTotal;
-          
-          if (!ledgerAmount) {
-            // Fallback: calculate from items
-            ledgerAmount = supplierInvoice.totalAmount;
-            if (supplierInvoice.items && supplierInvoice.items.length > 0) {
-              let subtotal = 0;
-              let totalDiscount = 0;
-              supplierInvoice.items.forEach(item => {
-                const sub = (item.quantity || 0) * (item.unitPrice || 0);
-                subtotal += sub;
-                const directPct = item.purchaseDiscount?.directDiscountPercentage || 0;
-                const extraPct = item.purchaseDiscount?.supplierExtraDiscountPercentage || 0;
-                const floatingPct = item.purchaseDiscount?.floatingDiscountPercentage || 0;
-                const directAmt = (sub * directPct) / 100;
-                const afterDir = sub - directAmt;
-                const extraAmt = (afterDir * extraPct) / 100;
-                const afterExt = afterDir - extraAmt;
-                const floatingAmt = (afterExt * floatingPct) / 100;
-                totalDiscount += directAmt + extraAmt + floatingAmt;
-              });
-              ledgerAmount = subtotal - totalDiscount;
-            }
-          }
-          
-          const lastEntry = await SupplierLedger.findOne(
-            { supplier: supplierId },
-            {},
-            { sort: { 'createdAt': -1 } }
-          );
-          
-          let previousBalance = lastEntry ? lastEntry.runningBalance : 0;
-          
-          const ledgerEntry = new SupplierLedger({
-            supplier: supplierId,
-            supplierName: supplier?.name || supplierInvoice.supplierName,
-            supplierCode: supplier?.code || supplierInvoice.supplierCode,
-            entryDate: supplierInvoice.invoiceDate,
-            transactionType: "Invoice",
-            invoice: supplierInvoice._id,
-            invoiceNumber: supplierInvoice.invoiceNumber,
-            invoiceValue: ledgerAmount,
-            debitAmount: ledgerAmount,
-            creditAmount: 0,
-            runningBalance: previousBalance + ledgerAmount,
-            description: `Purchase Invoice ${supplierInvoice.invoiceNumber} approved`,
-            creditDays: supplierInvoice.creditDays || 0,
-            dueDate: supplierInvoice.dueDate,
-            createdBy: req.user._id
-          });
-          
-          await ledgerEntry.save();
-          console.log(`✅ Created supplier ledger entry for approved invoice: ${supplierInvoice.invoiceNumber}, Amount: ₹${ledgerAmount}`);
-        }
-      } catch (ledgerError) {
-        console.error("⚠️ Error creating supplier ledger entry on approval:", ledgerError.message);
-      }
+      await applySupplierInvoiceApprovalEffects(supplierInvoice, req.dbConnection, req.user._id);
+    }
 
-      // Auto-Apply Purchase Schemes (the `Points` model / "Purchasing Points" module).
-      // Mirrors the GRN hook: invoice lines carry a `product` ref but no scope, so
-      // the product's brand/category/subcategory is looked up before matching.
-      try {
-        const { Product } = getModels(req.dbConnection);
-        const productIds = (supplierInvoice.items || [])
-          .map((item) => item.product)
-          .filter(Boolean);
+    if (status === "Cancelled") {
+      // Unlock GRN so a corrected invoice can be created if needed
+      await unlockGrnFromInvoice(GRN, supplierInvoice.grn);
 
-        const products = productIds.length > 0
-          ? await Product.find({ _id: { $in: productIds } })
-              .select("brand category subcategory")
-              .lean()
-          : [];
-
-        const scopeByProduct = new Map(
-          products.map((product) => [
-            String(product._id),
-            { brand: product.brand, category: product.category, subcategory: product.subcategory }
-          ])
-        );
-
-        const schemeItems = (supplierInvoice.items || []).map((item) => ({
-          productId: item.product,
-          quantity: item.quantity,
-          unitPrice: item.unitPrice,
-          totalPrice: item.totalPrice,
-          ...(scopeByProduct.get(String(item.product)) || {})
-        }));
-
-        const schemeResult = await schemeService.checkAndApplyPurchaseSchemes(
+      if (previousStatus === "Approved") {
+        await reverseSupplierInvoiceEntry(
+          supplierInvoice,
           req.dbConnection,
-          { items: schemeItems, at: supplierInvoice.invoiceDate || new Date() }
+          req.user._id,
+          remarks || "Supplier invoice cancelled"
         );
 
-        supplierInvoice.purchaseSchemeBenefits = {
-          appliedAt: schemeResult.schemes.length > 0 ? new Date() : null,
-          schemes: schemeResult.schemes.map((row) => ({
-            schemeId: row.schemeId,
-            schemeCode: row.schemeCode,
-            schemeName: row.schemeName,
-            slabSeq: row.slabSeq,
-            slabLabel: row.slabLabel,
-            basis: row.basis,
-            measuredValue: row.measuredValue,
-            points: row.points,
-            extraQuantity: row.extraQuantity,
-            discountAmount: row.discountAmount,
-            cashbackAmount: row.cashbackAmount,
-            description: row.description
-          })),
-          totalPoints: schemeResult.totalPoints,
-          totalExtraQuantity: schemeResult.totalExtraQuantity,
-          totalDiscountAmount: schemeResult.totalDiscountAmount,
-          totalCashbackAmount: schemeResult.totalCashbackAmount
-        };
-        await supplierInvoice.save();
-      } catch (schemeError) {
-        // Advisory only — never block an approval on it, but do log it.
-        console.error("⚠️ Purchase scheme auto-apply failed (non-critical):", schemeError.message);
+        const existingInvLedger = await SupplierLedger.findOne({
+          invoice: supplierInvoice._id,
+          transactionType: "Invoice"
+        }).lean();
+        const reversalExists = await SupplierLedger.findOne({
+          invoice: supplierInvoice._id,
+          transactionType: "Adjustment",
+          description: { $regex: /Cancelled/i }
+        }).lean();
+
+        if (existingInvLedger && !reversalExists) {
+          const reversalAmt = Number(existingInvLedger.debitAmount || existingInvLedger.invoiceValue || 0);
+          if (reversalAmt > 0) {
+            const supplier = await Supplier.findById(supplierInvoice.supplier).lean();
+            const lastEntry = await SupplierLedger.findOne(
+              { supplier: supplierInvoice.supplier },
+              {},
+              { sort: { createdAt: -1 } }
+            );
+            const prevBal = lastEntry ? lastEntry.runningBalance : 0;
+            const reversalEntry = new SupplierLedger({
+              supplier: supplierInvoice.supplier,
+              supplierName: supplier?.name || supplierInvoice.supplierName,
+              supplierCode: supplier?.code || supplierInvoice.supplierCode,
+              entryDate: new Date(),
+              transactionType: "Adjustment",
+              invoice: supplierInvoice._id,
+              invoiceNumber: supplierInvoice.invoiceNumber,
+              invoiceValue: reversalAmt,
+              debitAmount: 0,
+              creditAmount: reversalAmt,
+              runningBalance: prevBal - reversalAmt,
+              description: `Purchase Invoice ${supplierInvoice.invoiceNumber} Cancelled`,
+              createdBy: req.user._id
+            });
+            await reversalEntry.save();
+          }
+        }
       }
     }
 
@@ -1045,6 +1085,7 @@ export const updateSupplierInvoiceStatus = async (req, res) => {
       supplierInvoice: updatedInvoice
     });
   } catch (error) {
+    if (handlePeriodLockError(error, res)) return;
     console.error("Update Supplier Invoice Status Error:", error);
     res.status(500).json({
       success: false,
@@ -1079,16 +1120,10 @@ export const deleteSupplierInvoice = async (req, res) => {
       });
     }
 
-    // Unlock the GRN if it was locked by this invoice
-    if (supplierInvoice.grn) {
-      await GRN.findByIdAndUpdate(supplierInvoice.grn, {
-        isInvoiceCreated: false,
-        supplierInvoiceId: null,
-        invoiceCreatedAt: null,
-        status: 'Received' // Reset to Received status
-      });
-      console.log(`GRN unlocked after deleting draft invoice ${supplierInvoice.invoiceNumber}`);
-    }
+    await assertPeriodOpen(req.dbConnection, supplierInvoice.invoiceDate || Date.now(), 'supplier invoice deletion');
+
+    // Unlock the GRN cleanly and restore Received / Partially Received status
+    await unlockGrnFromInvoice(GRN, supplierInvoice.grn);
 
     // Delete any associated supplier ledger entries (shouldn't exist for Draft, but clean up just in case)
     try {

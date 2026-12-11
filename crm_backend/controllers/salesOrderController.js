@@ -1736,9 +1736,11 @@ const updateSalesOrderStatusUnlocked = async (req, res) => {
       Pending: ['Confirmed', 'Cancelled', 'Rejected'],
       Confirmed: ['Processing', 'Delivered', 'Cancelled', 'Rejected'],
       Processing: ['In Transit', 'Delivered', 'Cancelled', 'Rejected'],
-      'In Transit': ['Delivered', 'Cancelled', 'Rejected']
+      'In Transit': ['Delivered', 'Cancelled', 'Rejected'],
+      Missing: ['Confirmed', 'In Transit', 'Delivered', 'Cancelled', 'Rejected'],
+      Rescheduled: ['Confirmed', 'In Transit', 'Delivered', 'Cancelled', 'Rejected']
     };
-    const stockReservedStatuses = ['Confirmed', 'Processing', 'In Transit'];
+    const stockReservedStatuses = ['Confirmed', 'Processing', 'In Transit', 'Missing', 'Rescheduled'];
     const allowedNextStatuses = allowedTransitions[originalStatus] || [];
 
     if (!allowedNextStatuses.includes(status)) {
@@ -5643,6 +5645,14 @@ export const partialDispatch = async (req, res) => {
     }).session(session);
     if (existingInvoice) {
       return fail(400, { success: false, message: 'Cannot do partial dispatch — invoice already created for this order' });
+    }
+
+    const hasDeliveryMovements = await StockMovement.exists({
+      salesOrder: id,
+      movementRole: 'DELIVERY'
+    }).session(session);
+    if (hasDeliveryMovements) {
+      return fail(400, { success: false, message: 'Cannot do partial dispatch — delivery stock movements already exist for this order' });
     }
 
     if (!['new_order', 'deviation'].includes(action)) {

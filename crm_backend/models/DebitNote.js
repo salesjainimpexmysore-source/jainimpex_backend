@@ -70,6 +70,13 @@ const debitNoteSchema = new mongoose.Schema({
   },
   grnNumber: String,
 
+  // Warehouse from which returned goods are deducted
+  warehouse: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "Warehouse"
+  },
+  warehouseName: String,
+
   debitNoteDate: {
     type: Date,
     required: true,
@@ -128,47 +135,29 @@ const debitNoteSchema = new mongoose.Schema({
   timestamps: true
 });
 
-// Pre-save middleware for calculations
-debitNoteSchema.pre("save", function(next) {
-  // Calculate GST and total for each item
-  this.items.forEach(item => {
-    const baseAmount = item.quantity * item.unitPrice;
-    item.gstAmount = (baseAmount * item.gst) / 100;
-    item.totalPrice = baseAmount + item.gstAmount;
+const computeDebitNoteAmounts = (doc) => {
+  (doc.items || []).forEach(item => {
+    const baseAmount = Number(item.quantity || 0) * Number(item.unitPrice || 0);
+    const gstPct = Number(item.gst || 0);
+    // unitPrice is MRP (GST-inclusive): extract embedded GST rather than adding on top
+    item.gstAmount = gstPct > 0 ? baseAmount - baseAmount / (1 + gstPct / 100) : 0;
+    item.totalPrice = baseAmount;
   });
 
-  // Calculate totals
-  this.subtotal = this.items.reduce((sum, item) => {
-    return sum + (item.quantity * item.unitPrice);
-  }, 0);
+  doc.subtotal = (doc.items || []).reduce((sum, item) => sum + (Number(item.quantity || 0) * Number(item.unitPrice || 0)), 0);
+  doc.totalGst = (doc.items || []).reduce((sum, item) => sum + (item.gstAmount || 0), 0);
+  doc.totalAmount = doc.subtotal;
+};
 
-  this.totalGst = this.items.reduce((sum, item) => {
-    return sum + (item.gstAmount || 0);
-  }, 0);
-
-  this.totalAmount = this.subtotal + this.totalGst;
+// Pre-save middleware for calculations
+debitNoteSchema.pre("save", function(next) {
+  computeDebitNoteAmounts(this);
   next();
 });
 
 // Pre-validate middleware to ensure calculations are done
 debitNoteSchema.pre("validate", function(next) {
-  // Calculate GST and total for each item
-  this.items.forEach(item => {
-    const baseAmount = item.quantity * item.unitPrice;
-    item.gstAmount = (baseAmount * item.gst) / 100;
-    item.totalPrice = baseAmount + item.gstAmount;
-  });
-
-  // Calculate totals
-  this.subtotal = this.items.reduce((sum, item) => {
-    return sum + (item.quantity * item.unitPrice);
-  }, 0);
-
-  this.totalGst = this.items.reduce((sum, item) => {
-    return sum + (item.gstAmount || 0);
-  }, 0);
-
-  this.totalAmount = this.subtotal + this.totalGst;
+  computeDebitNoteAmounts(this);
   next();
 });
 

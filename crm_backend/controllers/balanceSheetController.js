@@ -72,7 +72,7 @@ async function buildWeightedAvgCost(reportDate, dbConnection) {
   const { GRN, StockMovement } = getModels(dbConnection);
   const grns = await GRN.find({
     grnDate: { $lte: reportDate },
-    status: { $nin: ['Cancelled'] }
+    status: { $in: ['Received', 'Partially Received', 'Completed'] }
   }).lean();
 
   const map = {}; // productId -> { totalQty, totalCost }
