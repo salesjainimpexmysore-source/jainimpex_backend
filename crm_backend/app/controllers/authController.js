@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { generateToken } from '../../utils/jwtUtils.js';
 import { setAuthCookie, clearAuthCookie } from '../../utils/cookieUtils.js';
 import { getCompanyConnection } from '../../config/multiDatabase.js';
@@ -103,6 +104,12 @@ const findOrCreateUser = async (dealer, company) => {
       createdBy: dealer.createdBy || null,
     });
     console.log(`✅ User created for ${dealer.code} in ${company}: ${user._id}`);
+  } else {
+    const expectedStatus = dealer.isActive !== false ? 'Active' : 'Inactive';
+    if (user.status !== expectedStatus) {
+      user.status = expectedStatus;
+      await user.save();
+    }
   }
   return user;
 };
@@ -137,7 +144,7 @@ export const sendOTP = async (req, res) => {
     return res.json({
       success: true,
       message: 'OTP sent successfully',
-      otp, // TODO: Remove in production — send via SMS instead
+      ...(process.env.NODE_ENV !== 'production' ? { otp } : {}),
     });
   } catch (error) {
     console.error('Send OTP error:', error);
@@ -182,9 +189,16 @@ export const verifyOTP = async (req, res) => {
       found.map(async ({ company, dealer }) => {
         try {
           const user = await findOrCreateUser(dealer, company);
-          await user.updateLastLogin();
+          if (user.status !== 'Active' || dealer.isActive === false) {
+            return null;
+          }
+          const sessionId = crypto.randomUUID();
+          user.activeSessionId = sessionId;
+          user.lastLogin = new Date();
+          await user.save();
 
-          const token = generateToken(user._id, company);
+          const dealerTokenExpiry = process.env.DEALER_APP_JWT_EXPIRES_IN || '90d';
+          const token = generateToken(user._id, company, sessionId, dealerTokenExpiry);
 
           return {
             ...COMPANY_INFO[company],
@@ -299,6 +313,13 @@ export const getDealerProfile = async (req, res) => {
 // ─────────────────────────────────────────────────────────────────────────────
 export const logoutDealer = async (req, res) => {
   try {
+    if (req.user && req.company) {
+      const { User, Dealer } = getModels(req.company);
+      await Promise.all([
+        User.findByIdAndUpdate(req.user._id, { activeSessionId: null }),
+        Dealer.findOneAndUpdate({ code: req.user.username }, { fcmToken: null }),
+      ]);
+    }
     clearAuthCookie(res);
     return res.json({ success: true, message: 'Logout successful' });
   } catch (error) {

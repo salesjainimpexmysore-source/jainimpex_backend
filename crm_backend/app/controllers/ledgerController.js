@@ -127,15 +127,24 @@ async function buildCombinedEntries(db, dealerId, startDate, endDate) {
   return combined;
 }
 
-// Calculate opening balance (sum of all entries BEFORE startDate)
-async function calcOpeningBalance(db, dealerId, startDate) {
-  if (!startDate) return 0;
+// Calculate opening balance: Dealer Master openingBalance + all entries BEFORE startDate
+async function calcOpeningBalance(db, dealer, startDate) {
+  const masterOB = dealer?.openingBalance || 0;
+  const masterOBType = dealer?.openingBalanceType || 'Dr';
+  // Dr = dealer owes us (positive), Cr = advance / credit (negative)
+  let bal = masterOBType === 'Dr' ? masterOB : -masterOB;
+
+  if (!startDate) return bal;
   const { DealerLedger, DealerInvoice } = getModels(db);
   const before = new Date(startDate);
 
   const [oldBefore, invBefore] = await Promise.all([
-    DealerLedger.find({ dealer: dealerId, entryDate: { $lt: before } }).lean(),
-    DealerInvoice.find({ dealer: dealerId, isDeleted: false, isDraft: false, invoiceDate: { $lt: before } }).lean(),
+    DealerLedger.find({
+      dealer: dealer._id,
+      transactionType: { $in: ['Invoice', 'Payment', 'Advance Payment', 'Advance Adjustment', 'Credit Note'] },
+      entryDate: { $lt: before },
+    }).lean(),
+    DealerInvoice.find({ dealer: dealer._id, isDeleted: false, isDraft: false, invoiceDate: { $lt: before } }).lean(),
   ]);
 
   const invIdsInOld = new Set(
@@ -145,7 +154,6 @@ async function calcOpeningBalance(db, dealerId, startDate) {
       .filter(Boolean)
   );
 
-  let bal = 0;
   oldBefore.forEach(e => { bal += (e.debitAmount || 0) - (e.creditAmount || 0); });
   invBefore.forEach(inv => {
     if (!invIdsInOld.has(inv._id.toString())) bal += inv.totalAmount || 0;
@@ -164,12 +172,16 @@ export const getMyLedger = async (req, res) => {
     const { page = 1, limit = 20, startDate, endDate } = req.query;
 
     const combined = await buildCombinedEntries(req.dbConnection, dealer._id, startDate, endDate);
-    const openingBalance = await calcOpeningBalance(req.dbConnection, dealer._id, startDate);
+    const openingBalance = await calcOpeningBalance(req.dbConnection, dealer, startDate);
 
     // Attach running balance (ascending order = oldest first)
     let bal = openingBalance;
+    let totalDebit = 0;
+    let totalCredit = 0;
     combined.forEach(e => {
-      bal += e.debitAmount - e.creditAmount;
+      totalDebit += e.debitAmount || 0;
+      totalCredit += e.creditAmount || 0;
+      bal += (e.debitAmount || 0) - (e.creditAmount || 0);
       e.runningBalance = bal;
     });
 
@@ -183,6 +195,13 @@ export const getMyLedger = async (req, res) => {
       ledger: page_entries,
       openingBalance,
       closingBalance: bal,
+      summary: {
+        openingBalance,
+        totalDebit,
+        totalCredit,
+        currentBalance: bal,
+        totalTransactions: total,
+      },
       pagination: {
         currentPage: parseInt(page),
         totalPages: Math.ceil(total / parseInt(limit)),
@@ -211,7 +230,7 @@ export const getLedgerStatement = async (req, res) => {
     }
 
     const combined = await buildCombinedEntries(req.dbConnection, dealer._id, startDate, endDate);
-    const openingBalance = await calcOpeningBalance(req.dbConnection, dealer._id, startDate);
+    const openingBalance = await calcOpeningBalance(req.dbConnection, dealer, startDate);
 
     let bal = openingBalance;
     combined.forEach(e => {
@@ -242,10 +261,19 @@ export const getOutstandingAmount = async (req, res) => {
     const dealer = await Dealer.findOne({ code: req.user.username });
     if (!dealer) return res.status(404).json({ success: false, message: 'Dealer not found' });
 
-    // Combine both sources for accurate outstanding
+    const masterOB = dealer.openingBalance || 0;
+    const masterOBType = dealer.openingBalanceType || 'Dr';
+    const openingBaseline = masterOBType === 'Dr' ? masterOB : -masterOB;
+
+    // Combine both sources for accurate outstanding (matching web Dealer Ledger)
     const [oldTotals, invTotals, invIdsInOld] = await Promise.all([
       DealerLedger.aggregate([
-        { $match: { dealer: dealer._id } },
+        {
+          $match: {
+            dealer: dealer._id,
+            transactionType: { $in: ['Invoice', 'Payment', 'Advance Payment', 'Advance Adjustment', 'Credit Note'] },
+          },
+        },
         { $group: { _id: null, totalDebit: { $sum: '$debitAmount' }, totalCredit: { $sum: '$creditAmount' } } },
       ]),
       DealerInvoice.find({ dealer: dealer._id, isDeleted: false, isDraft: false }).lean(),
@@ -265,14 +293,16 @@ export const getOutstandingAmount = async (req, res) => {
       .filter(inv => !invoiceIdsInOldLedger.has(inv._id.toString()))
       .reduce((s, inv) => s + (inv.totalAmount || 0), 0);
 
-    const totalOutstanding = Math.max(0, oldDebit + newInvoiceTotal - oldCredit);
+    const netBalance       = openingBaseline + oldDebit + newInvoiceTotal - oldCredit;
+    const totalOutstanding = netBalance;
     const creditLimit      = dealer.creditLimit || 0;
-    const availableBalance = Math.max(0, creditLimit - totalOutstanding);
+    const availableBalance = Math.max(0, creditLimit - Math.max(0, netBalance));
 
     res.json({
       success: true,
       outstanding: {
         totalOutstanding,
+        advanceBalance: netBalance < 0 ? Math.abs(netBalance) : 0,
         creditLimit,
         availableBalance,
         creditDaysRegular: dealer.creditDaysRegular || 0,

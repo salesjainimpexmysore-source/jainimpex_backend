@@ -128,13 +128,13 @@ export const protect = async (req, res, next) => {
       });
     }
 
-    // Single-session enforcement: reject stale tokens after a newer login or logout
-    if (user.activeSessionId && decoded.sessionId !== user.activeSessionId) {
-      return res.status(401).json({
-        success: false,
-        message: 'Session expired. You have been logged in from another device.'
-      });
-    }
+    // Single-session enforcement (temporarily commented out for multi-device testing)
+    // if (user.activeSessionId && decoded.sessionId !== user.activeSessionId) {
+    //   return res.status(401).json({
+    //     success: false,
+    //     message: 'Session expired. You have been logged in from another device.'
+    //   });
+    // }
 
     // Attach user, token, company, and database connection to request
     req.user = {

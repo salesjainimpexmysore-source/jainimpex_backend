@@ -517,16 +517,50 @@ export const generatePDF = (data) => {
 };
 
 // Generate Invoice PDF - Matching web invoice format
-export const generateInvoicePDF = (invoice) => {
+const COMPANY_DISPLAY_NAMES = {
+  'jain-impex': 'Jain Impex',
+  'ridhi': 'Ridhi Build Mart',
+  'shree-jain-impex': 'Shree Jain Impex',
+};
+
+const COMPANY_LOGO_FILES = {
+  'jain-impex': 'logo.jpeg',
+  'ridhi': 'ridhi-logo.png',
+  'shree-jain-impex': 'shree-jain-impex-logo.png',
+};
+
+const fmtPdfAmt = (amount) => {
+  const num = Number(amount) || 0;
+  return `Rs. ${num.toLocaleString('en-IN', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+};
+
+const fmtPdfDate = (d) => {
+  if (!d) return '-';
+  try {
+    return new Date(d).toLocaleDateString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    });
+  } catch {
+    return '-';
+  }
+};
+
+export const generateInvoicePDF = (invoice, { company } = {}) => {
   return new Promise((resolve, reject) => {
     try {
+      const companyName = COMPANY_DISPLAY_NAMES[company] || 'Jain Impex';
       const doc = new PDFDocument({
-        margin: 50,
+        margin: 36,
         size: "A4",
         info: {
-          Title: `Invoice - ${invoice.invoiceNumber}`,
-          Author: "Jain Impex",
-          Subject: `Invoice for ${invoice.dealerName || invoice.dealerCode}`,
+          Title: `Invoice - ${invoice.invoiceNumber || ''}`,
+          Author: companyName,
+          Subject: `Invoice for ${invoice.customerName || invoice.dealerName || invoice.dealerCode || ''}`,
         },
       });
 
@@ -537,346 +571,528 @@ export const generateInvoicePDF = (invoice) => {
         resolve(pdfData);
       });
 
-      // Invoice Header - matching web format
-      let currentY = 50;
+      const margin = 36;
+      const pageWidth = doc.page.width;
+      const contentWidth = pageWidth - margin * 2; // 523pt on A4
+      const primaryColor = "#3D2B8A";
+      const mutedColor = "#64748b";
+      const borderColor = "#cbd5e1";
+      const lightBg = "#f8fafc";
 
-      // Company Logo
+      let currentY = margin;
+
+      // Top Banner Header
+      doc
+        .fillColor(primaryColor)
+        .rect(margin, currentY, contentWidth, 62)
+        .fill();
+
+      // Company-specific Logo on white badge inside banner
+      let titleStartX = margin + 16;
       try {
-        const logoPath = path.join(__dirname, "../public/logo.jpeg");
-        doc.image(logoPath, doc.page.width / 2 - 40, currentY, { width: 80, height: 60 });
-        currentY += 80;
-      } catch (error) {
-        console.log("Logo not found, continuing without it");
-        currentY += 20;
+        const logoFile = COMPANY_LOGO_FILES[company] || 'logo.jpeg';
+        const logoPath = path.join(__dirname, "../public", logoFile);
+        doc
+          .fillColor("#ffffff")
+          .roundedRect(margin + 12, currentY + 9, 44, 44, 6)
+          .fill();
+        doc.image(logoPath, margin + 15, currentY + 12, {
+          fit: [38, 38],
+          align: "center",
+          valign: "center",
+        });
+        titleStartX = margin + 68;
+      } catch {
+        // Ignore missing logo
       }
 
-      // Invoice Title - matching web
       doc
-        .fillColor("#000000")
-        .fontSize(28)
+        .fillColor("#ffffff")
         .font("Helvetica-Bold")
-        .text("INVOICE", 0, currentY, { align: "center" });
-      
-      currentY += 25;
+        .fontSize(16)
+        .text(companyName.toUpperCase(), titleStartX, currentY + 14, { width: 270 });
+
       doc
-        .fontSize(14)
         .font("Helvetica")
-        .text(`Invoice No: ${invoice.invoiceNumber}`, 0, currentY, { align: "center" });
-      
-      currentY += 20;
-      const invoiceDate = invoice.invoiceDate
-        ? new Date(invoice.invoiceDate).toLocaleDateString("en-IN")
-        : "N/A";
-      doc
-        .fontSize(11)
-        .text(`Date: ${invoiceDate}`, 0, currentY, { align: "center" });
+        .fontSize(9)
+        .fillColor("#e2e8f0")
+        .text("TAX INVOICE", titleStartX, currentY + 36, { width: 270 });
 
-      currentY += 40;
-
-      // Company Info - matching web format
       doc
-        .fillColor("#000000")
-        .fontSize(14)
+        .fillColor("#ffffff")
         .font("Helvetica-Bold")
-        .text("JAIN IMPEX PLUMBING SOLUTIONS", 50, currentY);
-      
-      currentY += 20;
+        .fontSize(13)
+        .text(invoice.invoiceNumber || "DRAFT", margin + 300, currentY + 14, {
+          width: contentWidth - 312,
+          align: "right",
+        });
+
       doc
-        .fontSize(11)
         .font("Helvetica")
-        .text("123 Market Road, New Delhi - 110001", 50, currentY)
-        .text("GSTIN: 07ABCDE1234F125 | PAN: ABCDE1234F", 50, currentY + 12)
-        .text("Contact: +91 99999 88888 | Email: info@jainimpex.com", 50, currentY + 24);
+        .fontSize(9)
+        .fillColor("#e2e8f0")
+        .text(`Date: ${fmtPdfDate(invoice.invoiceDate)}`, margin + 300, currentY + 36, {
+          width: contentWidth - 312,
+          align: "right",
+        });
 
-      currentY += 50;
+      currentY += 74;
 
-      // Bill To section - matching web format
+      // Two-Column Meta Cards: Left = Invoice Details, Right = Bill To
+      const colGap = 14;
+      const boxWidth = (contentWidth - colGap) / 2;
+      const leftX = margin;
+      const rightX = margin + boxWidth + colGap;
+
+      const customerName =
+        invoice.customerName || invoice.dealer?.name || invoice.dealerName || "-";
+      const customerAddress =
+        invoice.customerAddress || invoice.dealer?.address || "";
+      const customerPhone =
+        invoice.customerPhone || invoice.dealer?.phone || "";
+      const customerEmail =
+        invoice.customerEmail || invoice.dealer?.email || "";
+      const customerGST =
+        invoice.customerGST || invoice.dealer?.gst || "";
+      const orderNo =
+        invoice.salesOrder?.orderNumber || invoice.salesOrderNumber || "";
+
+      // Measure right box height dynamically so address never overlaps phone/GST
+      const billToLines = [];
+      if (customerAddress) billToLines.push(customerAddress);
+      if (customerPhone) billToLines.push(`Phone: ${customerPhone}`);
+      if (customerEmail) billToLines.push(`Email: ${customerEmail}`);
+      if (customerGST) billToLines.push(`GSTIN: ${customerGST}`);
+      const billToDetailText = billToLines.join("\n") || "Address not available";
+
+      doc.font("Helvetica-Bold").fontSize(10);
+      const custNameHeight = doc.heightOfString(customerName, { width: boxWidth - 20 });
+      doc.font("Helvetica").fontSize(8.5);
+      const custDetailHeight = doc.heightOfString(billToDetailText, {
+        width: boxWidth - 20,
+        lineGap: 2,
+      });
+
+      const leftRows = [
+        ["Invoice No", invoice.invoiceNumber || "-"],
+        ["Invoice Date", fmtPdfDate(invoice.invoiceDate)],
+      ];
+      if (orderNo) leftRows.push(["Order No", orderNo]);
+      if (invoice.creditDays != null) leftRows.push(["Credit Terms", `${invoice.creditDays} days`]);
+      if (invoice.dueDate) leftRows.push(["Due Date", fmtPdfDate(invoice.dueDate)]);
+      leftRows.push(["Payment Status", invoice.paymentStatus || "Pending"]);
+
+      const leftBoxContentHeight = 24 + leftRows.length * 14 + 8;
+      const rightBoxContentHeight = 24 + custNameHeight + 4 + custDetailHeight + 10;
+      const metaBoxHeight = Math.max(leftBoxContentHeight, rightBoxContentHeight, 92);
+
+      // Draw Left Box
       doc
-        .fillColor("#000000")
-        .fontSize(14)
+        .fillColor(lightBg)
+        .rect(leftX, currentY, boxWidth, metaBoxHeight)
+        .fill()
+        .strokeColor(borderColor)
+        .lineWidth(0.75)
+        .rect(leftX, currentY, boxWidth, metaBoxHeight)
+        .stroke();
+
+      doc
+        .fillColor(primaryColor)
         .font("Helvetica-Bold")
-        .text("Bill To:", 50, currentY);
-      
-      currentY += 20;
+        .fontSize(8.5)
+        .text("INVOICE DETAILS", leftX + 10, currentY + 8);
+
+      let ly = currentY + 24;
+      leftRows.forEach(([label, val]) => {
+        doc
+          .fillColor(mutedColor)
+          .font("Helvetica")
+          .fontSize(8.5)
+          .text(label, leftX + 10, ly, { width: 85 });
+        doc
+          .fillColor("#0f172a")
+          .font("Helvetica-Bold")
+          .fontSize(8.5)
+          .text(String(val), leftX + 95, ly, {
+            width: boxWidth - 105,
+            align: "right",
+          });
+        ly += 14;
+      });
+
+      // Draw Right Box
       doc
-        .fontSize(11)
-        .font("Helvetica");
-
-      const customerName = invoice.customerName || invoice.dealerName || (invoice.dealer?.name) || "N/A";
-      const customerAddress = invoice.customerAddress || invoice.dealer?.address || "N/A";
-      const customerPhone = invoice.customerPhone || invoice.dealer?.phone || "N/A";
-      const customerGST = invoice.customerGST || invoice.dealer?.gst || "";
-      const customerEmail = invoice.customerEmail || invoice.dealer?.email || "";
+        .fillColor(lightBg)
+        .rect(rightX, currentY, boxWidth, metaBoxHeight)
+        .fill()
+        .strokeColor(borderColor)
+        .lineWidth(0.75)
+        .rect(rightX, currentY, boxWidth, metaBoxHeight)
+        .stroke();
 
       doc
-        .text(customerName, 50, currentY)
-        .text(customerAddress, 50, currentY + 12)
-        .text(`Phone: ${customerPhone}`, 50, currentY + 24);
-      if (customerEmail) {
-        doc.text(`Email: ${customerEmail}`, 50, currentY + 36);
-        currentY += 12;
-      }
-      if (customerGST) {
-        doc.text(`GST: ${customerGST}`, 50, currentY + (customerEmail ? 36 : 24));
-        currentY += 12;
-      }
+        .fillColor(primaryColor)
+        .font("Helvetica-Bold")
+        .fontSize(8.5)
+        .text("BILL TO", rightX + 10, currentY + 8);
 
-      currentY += 40;
+      doc
+        .fillColor("#0f172a")
+        .font("Helvetica-Bold")
+        .fontSize(10)
+        .text(customerName, rightX + 10, currentY + 24, { width: boxWidth - 20 });
 
-      // Items Table - matching web format (S.No, Product, HSN, Qty, Rate, Amount, GST, Total)
-      const tableTop = currentY;
-      const tableStartX = 50;
-      const availableWidth = doc.page.width - 100; // Total available width
-      const rowHeight = 25;
+      doc
+        .fillColor("#334155")
+        .font("Helvetica")
+        .fontSize(8.5)
+        .text(billToDetailText, rightX + 10, currentY + 24 + custNameHeight + 4, {
+          width: boxWidth - 20,
+          lineGap: 2,
+        });
 
-      // Define column positions matching web format - optimized to fit page
-      // Total columns: 8 (S.No, Product, HSN, Qty, Rate, Amount, GST, Total)
-      // Page width: 595px, margins: 50px each side = 495px available
-      const colSNo = tableStartX;
-      const colSNoWidth = 30;
-      const colProduct = colSNo + colSNoWidth;
-      const colProductWidth = 100; // Reduced to fit
-      const colHSN = colProduct + colProductWidth;
-      const colHSNWidth = 45;
-      const colQty = colHSN + colHSNWidth;
-      const colQtyWidth = 35;
-      const colRate = colQty + colQtyWidth;
-      const colRateWidth = 50;
-      const colAmount = colRate + colRateWidth;
-      const colAmountWidth = 55;
-      const colGST = colAmount + colAmountWidth;
-      const colGSTWidth = 40; // For GST percentage (e.g., "18%")
-      const colTotal = colGST + colGSTWidth;
-      const colTotalWidth = 60;
-      
-      // Calculate actual table width (should be ~455px, well within 495px)
-      const tableWidth = colTotal + colTotalWidth - tableStartX;
+      currentY += metaBoxHeight + 14;
 
-      // Helper function for right-aligned header text
-      const drawHeaderRightText = (text, colStart, colWidth, y) => {
-        doc.fontSize(10).font("Helvetica-Bold");
-        const textWidth = doc.widthOfString(text);
-        const rightEdge = colStart + colWidth;
-        doc.text(text, rightEdge - textWidth - 5, y);
+      // Items Table Columns (Total = 523pt)
+      const cols = [
+        { key: "sno", label: "#", width: 24, align: "center" },
+        { key: "item", label: "Product / Code / HSN", width: 179, align: "left" },
+        { key: "unit", label: "Unit", width: 34, align: "center" },
+        { key: "qty", label: "Qty", width: 36, align: "right" },
+        { key: "rate", label: "Rate", width: 58, align: "right" },
+        { key: "disc", label: "Disc%", width: 42, align: "right" },
+        { key: "gst", label: "GST%", width: 38, align: "right" },
+        { key: "taxable", label: "Taxable", width: 56, align: "right" },
+        { key: "total", label: "Total", width: 56, align: "right" },
+      ];
+
+      let cx = margin;
+      cols.forEach((c) => {
+        c.x = cx;
+        cx += c.width;
+      });
+
+      const drawTableHeader = (y) => {
+        const headerH = 24;
+        doc
+          .fillColor(primaryColor)
+          .rect(margin, y, contentWidth, headerH)
+          .fill();
+
+        doc.fillColor("#ffffff").font("Helvetica-Bold").fontSize(8);
+        cols.forEach((c) => {
+          doc.text(c.label, c.x + 4, y + 8, {
+            width: c.width - 8,
+            align: c.align,
+          });
+        });
+        return y + headerH;
       };
 
-      // Table header - matching web format
-      doc
-        .fillColor("#f3f4f6")
-        .rect(tableStartX, tableTop, tableWidth, rowHeight)
-        .fill()
-        .strokeColor("#d1d5db")
-        .rect(tableStartX, tableTop, tableWidth, rowHeight)
-        .stroke()
-        .fillColor("#000000")
-        .fontSize(10)
-        .font("Helvetica-Bold")
-        .text("S.No", colSNo + 10, tableTop + 8)
-        .text("Product", colProduct + 10, tableTop + 8)
-        .text("HSN", colHSN + 10, tableTop + 8);
-      
-      // Right-aligned header columns
-      drawHeaderRightText("Qty", colQty, colQtyWidth, tableTop + 8);
-      drawHeaderRightText("Rate", colRate, colRateWidth, tableTop + 8);
-      drawHeaderRightText("Amount", colAmount, colAmountWidth, tableTop + 8);
-      drawHeaderRightText("GST", colGST, colGSTWidth, tableTop + 8);
-      drawHeaderRightText("Total", colTotal, colTotalWidth, tableTop + 8);
+      currentY = drawTableHeader(currentY);
 
-      // Table rows - matching web format
-      currentY = tableTop + rowHeight;
-      doc.fillColor("#000000").fontSize(10).font("Helvetica");
+      const items = Array.isArray(invoice.items) ? invoice.items : [];
+      if (items.length === 0) {
+        doc
+          .strokeColor(borderColor)
+          .rect(margin, currentY, contentWidth, 26)
+          .stroke();
+        doc
+          .fillColor(mutedColor)
+          .font("Helvetica")
+          .fontSize(9)
+          .text("No items in this invoice", margin + 10, currentY + 8);
+        currentY += 26;
+      } else {
+        items.forEach((item, index) => {
+          const productName = item.productName || item.product?.itemName || "Product";
+          const code = item.productCode || item.product?.productCode || "";
+          const hsn = item.HSNCode || item.product?.HSNCode || "";
+          const unit = item.unit || item.product?.unit || "PCS";
+          const subParts = [];
+          if (code) subParts.push(`Code: ${code}`);
+          if (hsn) subParts.push(`HSN: ${hsn}`);
+          if (item.isSchemeFreeItem) subParts.push("FREE SCHEME");
+          const subText = subParts.join("  |  ");
 
-      if (invoice.items && invoice.items.length > 0) {
-        invoice.items.forEach((item, index) => {
-          // Check if we need a new page (but limit to 2 pages max)
-          if (currentY > doc.page.height - 200 && doc.pageCount < 2) {
+          const itemColWidth = cols[1].width - 8;
+          doc.font("Helvetica-Bold").fontSize(8.5);
+          const nameH = doc.heightOfString(productName, { width: itemColWidth });
+          let subH = 0;
+          if (subText) {
+            doc.font("Helvetica").fontSize(7);
+            subH = doc.heightOfString(subText, { width: itemColWidth }) + 2;
+          }
+          const rowH = Math.max(24, nameH + subH + 10);
+
+          // Paginate cleanly without overlapping footer
+          if (currentY + rowH > doc.page.height - 90) {
             doc.addPage();
-            currentY = 50;
-            // Redraw header on new page
-            doc
-              .fillColor("#f3f4f6")
-              .rect(tableStartX, currentY, tableWidth, rowHeight)
-              .fill()
-              .strokeColor("#d1d5db")
-              .rect(tableStartX, currentY, tableWidth, rowHeight)
-              .stroke()
-              .fillColor("#000000")
-              .fontSize(10)
-              .font("Helvetica-Bold")
-              .text("S.No", colSNo + 10, currentY + 8)
-              .text("Product", colProduct + 10, currentY + 8)
-              .text("HSN", colHSN + 10, currentY + 8);
-            
-            // Right-aligned header columns on new page
-            drawHeaderRightText("Qty", colQty, colQtyWidth, currentY + 8);
-            drawHeaderRightText("Rate", colRate, colRateWidth, currentY + 8);
-            drawHeaderRightText("Amount", colAmount, colAmountWidth, currentY + 8);
-            drawHeaderRightText("GST", colGST, colGSTWidth, currentY + 8);
-            drawHeaderRightText("Total", colTotal, colTotalWidth, currentY + 8);
-            currentY += rowHeight;
+            currentY = margin;
+            currentY = drawTableHeader(currentY);
           }
 
-          // Draw row border
+          if (index % 2 === 1) {
+            doc
+              .fillColor("#f8fafc")
+              .rect(margin, currentY, contentWidth, rowH)
+              .fill();
+          }
+
           doc
-            .strokeColor("#d1d5db")
-            .rect(tableStartX, currentY, tableWidth, rowHeight)
+            .strokeColor("#e2e8f0")
+            .lineWidth(0.5)
+            .rect(margin, currentY, contentWidth, rowH)
             .stroke();
 
-          const productName = item.productName || item.product?.itemName || "N/A";
-          const hsnCode = item.HSNCode || "N/A";
-          const quantity = item.quantity || 0;
-          const unitPrice = item.unitPrice || 0;
-          const gstPercent = item.gst || 0;
-          const discountPercent = item.discountPercentage || 0;
-          
-          // Calculate amounts matching web format
-          const baseAmount = quantity * unitPrice; // Amount before discount
-          const discountAmount = item.discountAmount || (baseAmount * discountPercent) / 100;
-          const amountAfterDiscount = baseAmount - discountAmount; // Amount after discount, before GST
-          const gstAmount = item.gstAmount || (amountAfterDiscount * gstPercent) / 100;
-          const itemTotal = amountAfterDiscount + gstAmount; // Final total (after discount + GST)
+          const quantity = Number(item.quantity) || 0;
+          const unitPrice = Number(item.unitPrice) || 0;
+          const gstPercent = Number(item.gst) || 0;
+          const discPct =
+            item.effectiveDiscountPercentage != null
+              ? Number(item.effectiveDiscountPercentage)
+              : (Number(item.discountPercentage) || 0) + (Number(item.dealerExtraDiscount) || 0);
 
-          // Format amounts
-          const formatAmount = (amount) => {
-            return amount.toLocaleString('en-IN', { 
-              minimumFractionDigits: 2, 
-              maximumFractionDigits: 2 
-            });
-          };
+          const baseAmount = quantity * unitPrice;
+          const discountAmount =
+            item.discountAmount != null
+              ? Number(item.discountAmount)
+              : (baseAmount * discPct) / 100;
+          const taxableAmount = Math.max(0, baseAmount - discountAmount);
+          const gstAmount =
+            item.gstAmount != null
+              ? Number(item.gstAmount)
+              : (taxableAmount * gstPercent) / 100;
+          const itemTotal =
+            item.totalPrice != null ? Number(item.totalPrice) : taxableAmount + gstAmount;
 
-          // Helper to draw right-aligned text in table cells
-          const drawTableRightText = (text, colStart, colWidth, y) => {
-            doc.fontSize(10);
-            const textWidth = doc.widthOfString(text);
-            const rightEdge = colStart + colWidth;
-            doc.text(text, rightEdge - textWidth - 5, y);
-          };
+          const textY = currentY + 5;
 
           doc
-            .text(String(index + 1), colSNo + 10, currentY + 8)
-            .text(productName, colProduct + 10, currentY + 8, { width: colProductWidth - 20 })
-            .text(hsnCode, colHSN + 10, currentY + 8, { width: colHSNWidth - 20 });
-          
-          // Right-aligned columns using absolute positioning
-          // Amount column shows: quantity * unitPrice (before discount, matching web)
-          drawTableRightText(quantity.toFixed(0), colQty, colQtyWidth, currentY + 8);
-          drawTableRightText(`₹${formatAmount(unitPrice)}`, colRate, colRateWidth, currentY + 8);
-          drawTableRightText(`₹${formatAmount(baseAmount)}`, colAmount, colAmountWidth, currentY + 8);
-          drawTableRightText(`${gstPercent}%`, colGST, colGSTWidth, currentY + 8);
-          drawTableRightText(`₹${formatAmount(itemTotal)}`, colTotal, colTotalWidth, currentY + 8);
+            .fillColor(mutedColor)
+            .font("Helvetica")
+            .fontSize(8)
+            .text(String(index + 1), cols[0].x + 4, textY, {
+              width: cols[0].width - 8,
+              align: "center",
+            });
 
-          currentY += rowHeight;
+          doc
+            .fillColor("#0f172a")
+            .font("Helvetica-Bold")
+            .fontSize(8.5)
+            .text(productName, cols[1].x + 4, textY, { width: itemColWidth });
+
+          if (subText) {
+            doc
+              .fillColor(mutedColor)
+              .font("Helvetica")
+              .fontSize(7)
+              .text(subText, cols[1].x + 4, textY + nameH + 2, { width: itemColWidth });
+          }
+
+          doc.fillColor("#334155").font("Helvetica").fontSize(8);
+          doc.text(unit, cols[2].x + 4, textY, { width: cols[2].width - 8, align: "center" });
+          doc.text(String(quantity), cols[3].x + 4, textY, { width: cols[3].width - 8, align: "right" });
+          doc.text(fmtPdfAmt(unitPrice), cols[4].x + 4, textY, { width: cols[4].width - 8, align: "right" });
+          doc.text(discPct > 0 ? `${discPct.toFixed(1)}%` : "-", cols[5].x + 4, textY, {
+            width: cols[5].width - 8,
+            align: "right",
+          });
+          doc.text(`${gstPercent}%`, cols[6].x + 4, textY, { width: cols[6].width - 8, align: "right" });
+          doc.text(fmtPdfAmt(taxableAmount), cols[7].x + 4, textY, {
+            width: cols[7].width - 8,
+            align: "right",
+          });
+
+          doc
+            .fillColor(primaryColor)
+            .font("Helvetica-Bold")
+            .fontSize(8)
+            .text(fmtPdfAmt(itemTotal), cols[8].x + 4, textY, {
+              width: cols[8].width - 8,
+              align: "right",
+            });
+
+          currentY += rowH;
         });
-      } else {
-        doc
-          .fillColor("#64748b")
-          .fontSize(10)
-          .text("No items in this invoice", tableStartX + 10, currentY + 8);
-        currentY += rowHeight;
       }
 
-      // Totals section - matching web format with proper alignment
-      currentY += 20;
-      const summaryWidth = 250;
-      const summaryStartX = doc.page.width - summaryWidth - 50;
-      const labelX = summaryStartX + 15;
-      const amountRightEdge = summaryStartX + summaryWidth - 15;
-
-      doc
-        .strokeColor("#d1d5db")
-        .rect(summaryStartX, currentY, summaryWidth, 100)
-        .stroke();
-
-      const subtotal = invoice.subtotal || 0;
-      const totalDiscount = invoice.totalDiscount || 0;
-      const totalGst = invoice.totalGst || 0;
-      const totalAmount = invoice.totalAmount || 0;
-
-      let summaryY = currentY + 15;
-      const formatAmount = (amount) => {
-        return amount.toLocaleString('en-IN', { 
-          minimumFractionDigits: 2, 
-          maximumFractionDigits: 2 
-        });
-      };
-
-      // Helper function to draw right-aligned text without wrapping
-      const drawRightAlignedText = (text, x, y, fontSize = 10) => {
-        doc.fontSize(fontSize);
-        const textWidth = doc.widthOfString(text);
-        doc.text(text, x - textWidth, y);
-      };
-
-      // Subtotal - using absolute positioning to prevent wrapping
-      doc
-        .fontSize(10)
-        .font("Helvetica")
-        .text("Subtotal:", labelX, summaryY);
-      
-      const subtotalText = `₹${formatAmount(subtotal)}`;
-      drawRightAlignedText(subtotalText, amountRightEdge, summaryY, 10);
-
-      summaryY += 20;
-      // Draw border
-      doc
-        .strokeColor("#d1d5db")
-        .moveTo(labelX, summaryY - 5)
-        .lineTo(amountRightEdge, summaryY - 5)
-        .stroke();
-
-      // Discount
-      if (totalDiscount > 0) {
-        doc.text("Discount:", labelX, summaryY);
-        const discountText = `₹${formatAmount(totalDiscount)}`;
-        drawRightAlignedText(discountText, amountRightEdge, summaryY, 10);
-        summaryY += 20;
+      // Service Charges Section (if any)
+      const serviceCharges = Array.isArray(invoice.serviceCharges) ? invoice.serviceCharges : [];
+      if (serviceCharges.length > 0) {
+        currentY += 12;
+        if (currentY + 50 > doc.page.height - 90) {
+          doc.addPage();
+          currentY = margin;
+        }
         doc
-          .strokeColor("#d1d5db")
-          .moveTo(labelX, summaryY - 5)
-          .lineTo(amountRightEdge, summaryY - 5)
-          .stroke();
+          .fillColor(primaryColor)
+          .font("Helvetica-Bold")
+          .fontSize(9.5)
+          .text("Service / Additional Charges", margin, currentY);
+        currentY += 14;
+
+        serviceCharges.forEach((sc) => {
+          const scH = 20;
+          if (currentY + scH > doc.page.height - 90) {
+            doc.addPage();
+            currentY = margin;
+          }
+          doc
+            .fillColor(lightBg)
+            .rect(margin, currentY, contentWidth, scH)
+            .fill()
+            .strokeColor("#e2e8f0")
+            .rect(margin, currentY, contentWidth, scH)
+            .stroke();
+
+          doc
+            .fillColor("#0f172a")
+            .font("Helvetica")
+            .fontSize(8.5)
+            .text(
+              `${sc.chargeName || "Service Charge"}${sc.sacCode ? ` (SAC: ${sc.sacCode})` : ""}`,
+              margin + 8,
+              currentY + 6,
+              { width: 320 }
+            );
+          doc
+            .fillColor("#0f172a")
+            .font("Helvetica-Bold")
+            .fontSize(8.5)
+            .text(fmtPdfAmt(sc.totalAmount ?? sc.amount), margin + 330, currentY + 6, {
+              width: contentWidth - 338,
+              align: "right",
+            });
+          currentY += scH;
+        });
       }
 
-      // GST
-      doc.text("GST:", labelX, summaryY);
-      const gstText = `₹${formatAmount(totalGst)}`;
-      drawRightAlignedText(gstText, amountRightEdge, summaryY, 10);
+      // Financial Summary Box
+      const subtotal = Number(invoice.subtotal) || items.reduce((s, i) => s + (Number(i.quantity) || 0) * (Number(i.unitPrice) || 0), 0);
+      const totalDiscount = Number(invoice.totalDiscount) || 0;
+      const totalGst = Number(invoice.totalGst) || 0;
+      const serviceChargesTotal = Number(invoice.serviceChargesTotal) || 0;
+      const totalAmount = Number(invoice.totalAmount) || 0;
+      const paidAmount = Number(invoice.paidAmount) || 0;
+      const balanceDue = Math.max(0, totalAmount - paidAmount);
 
-      summaryY += 20;
+      const summaryRows = [["Subtotal", fmtPdfAmt(subtotal), "#0f172a"]];
+      if (totalDiscount > 0) summaryRows.push(["Total Discount", `- ${fmtPdfAmt(totalDiscount)}`, "#16a34a"]);
+      if (serviceChargesTotal > 0) summaryRows.push(["Service Charges", fmtPdfAmt(serviceChargesTotal), "#0f172a"]);
+      summaryRows.push(["GST", fmtPdfAmt(totalGst), "#0f172a"]);
+
+      const extraPaymentRows = [];
+      if (paidAmount > 0) extraPaymentRows.push(["Paid Amount", fmtPdfAmt(paidAmount), "#16a34a"]);
+      if (balanceDue > 0) extraPaymentRows.push(["Balance Due", fmtPdfAmt(balanceDue), "#dc2626"]);
+
+      const summaryBoxH =
+        10 + summaryRows.length * 16 + 26 + extraPaymentRows.length * 16 + 8;
+
+      currentY += 14;
+      if (currentY + summaryBoxH + 60 > doc.page.height - margin) {
+        doc.addPage();
+        currentY = margin;
+      }
+
+      const summaryWidth = 240;
+      const summaryX = margin + contentWidth - summaryWidth;
+
       doc
-        .strokeColor("#d1d5db")
-        .moveTo(labelX, summaryY - 5)
-        .lineTo(amountRightEdge, summaryY - 5)
+        .fillColor(lightBg)
+        .rect(summaryX, currentY, summaryWidth, summaryBoxH)
+        .fill()
+        .strokeColor(borderColor)
+        .lineWidth(0.75)
+        .rect(summaryX, currentY, summaryWidth, summaryBoxH)
         .stroke();
 
-      // Total - matching web format (bold, gray background)
+      let sy = currentY + 10;
+      summaryRows.forEach(([label, val, color]) => {
+        doc
+          .fillColor(mutedColor)
+          .font("Helvetica")
+          .fontSize(9)
+          .text(label, summaryX + 12, sy, { width: 110 });
+        doc
+          .fillColor(color)
+          .font("Helvetica-Bold")
+          .fontSize(9)
+          .text(val, summaryX + 120, sy, { width: summaryWidth - 132, align: "right" });
+        sy += 16;
+      });
+
+      // Grand Total Highlight Row
       doc
-        .fillColor("#f3f4f6")
-        .rect(summaryStartX, summaryY, summaryWidth, 25)
+        .fillColor(primaryColor)
+        .rect(summaryX, sy, summaryWidth, 24)
         .fill();
-      
       doc
-        .fillColor("#000000")
-        .fontSize(11)
+        .fillColor("#ffffff")
         .font("Helvetica-Bold")
-        .text("Total:", labelX, summaryY + 8);
-      
-      const totalText = `₹${formatAmount(totalAmount)}`;
-      drawRightAlignedText(totalText, amountRightEdge, summaryY + 8, 11);
-
-      // Footer - matching web format
-      currentY = summaryY + 50;
+        .fontSize(10)
+        .text("Grand Total", summaryX + 12, sy + 7, { width: 110 });
       doc
-        .fillColor("#000000")
-        .fontSize(11)
-        .font("Helvetica")
-        .text("Thank you for your business!", 0, currentY, { align: "center" });
-      
-      if (invoice.totalPoints > 0) {
-        currentY += 20;
+        .text(fmtPdfAmt(totalAmount), summaryX + 120, sy + 7, {
+          width: summaryWidth - 132,
+          align: "right",
+        });
+      sy += 28;
+
+      extraPaymentRows.forEach(([label, val, color]) => {
         doc
-          .text(`Points Earned: ${invoice.totalPoints}`, 0, currentY, { align: "center" });
+          .fillColor(mutedColor)
+          .font("Helvetica")
+          .fontSize(9)
+          .text(label, summaryX + 12, sy, { width: 110 });
+        doc
+          .fillColor(color)
+          .font("Helvetica-Bold")
+          .fontSize(9)
+          .text(val, summaryX + 120, sy, { width: summaryWidth - 132, align: "right" });
+        sy += 16;
+      });
+
+      // Footer
+      currentY += summaryBoxH + 22;
+      if (currentY + 50 > doc.page.height - margin) {
+        doc.addPage();
+        currentY = margin;
       }
+
+      if (invoice.totalPoints > 0) {
+        doc
+          .fillColor("#854d0e")
+          .font("Helvetica-Bold")
+          .fontSize(9.5)
+          .text(`Points Earned: ${Number(invoice.totalPoints).toLocaleString('en-IN')}`, margin, currentY, {
+            width: contentWidth,
+            align: "center",
+          });
+        currentY += 16;
+      }
+
+      doc
+        .fillColor("#0f172a")
+        .font("Helvetica-Bold")
+        .fontSize(10)
+        .text("Thank you for your business!", margin, currentY, {
+          width: contentWidth,
+          align: "center",
+        });
+
+      currentY += 14;
+      doc
+        .fillColor(mutedColor)
+        .font("Helvetica")
+        .fontSize(8)
+        .text(
+          `This is a computer-generated invoice from ${companyName} and does not require a physical signature.`,
+          margin,
+          currentY,
+          { width: contentWidth, align: "center" }
+        );
 
       doc.end();
     } catch (error) {

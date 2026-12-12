@@ -3,17 +3,21 @@
  * Dealers submit cart as a request; admin approves/rejects from web.
  */
 
+import mongoose from 'mongoose';
 import { dealerOrderRequestSchema } from '../../models/DealerOrderRequest.js';
 import { dealerSchema }             from '../../models/Dealer.js';
 import { productSchema }            from '../../models/Product.js';
 import { dealerPricingSchema }      from '../../models/DealerPricing.js';
+import { discountMappingSchema }    from '../../models/DiscountMapping.js';
 import { salesOrderSchema }         from '../../models/SalesOrder.js';
+import { getPricingForProduct }     from './productController.js';
 
 const getModels = (db) => ({
   DealerOrderRequest: db.models.DealerOrderRequest || db.model('DealerOrderRequest', dealerOrderRequestSchema),
   Dealer:             db.models.Dealer             || db.model('Dealer',             dealerSchema),
   Product:            db.models.Product            || db.model('Product',            productSchema),
   DealerPricing:      db.models.DealerPricing      || db.model('DealerPricing',      dealerPricingSchema),
+  DiscountMapping:    db.models.DiscountMapping    || db.model('DiscountMapping',    discountMappingSchema),
   SalesOrder:         db.models.SalesOrder         || db.model('SalesOrder',         salesOrderSchema),
 });
 
@@ -21,7 +25,8 @@ const getModels = (db) => ({
 // Dealer submits cart as a new order request
 export const createOrderRequest = async (req, res) => {
   try {
-    const { DealerOrderRequest, Dealer, Product, DealerPricing } = getModels(req.dbConnection);
+    const models = getModels(req.dbConnection);
+    const { DealerOrderRequest, Dealer, Product } = models;
 
     const dealer = await Dealer.findOne({ code: req.user.username });
     if (!dealer) return res.status(404).json({ success: false, message: 'Dealer not found' });
@@ -38,6 +43,14 @@ export const createOrderRequest = async (req, res) => {
     let totalGst    = 0;
 
     for (const item of cartItems) {
+      if (!item?.productId || !mongoose.isValidObjectId(item.productId)) {
+        return res.status(400).json({ success: false, message: 'Invalid product ID in cart' });
+      }
+      const qty = Number(item.quantity);
+      if (!Number.isFinite(qty) || qty <= 0) {
+        return res.status(400).json({ success: false, message: 'Product quantity must be greater than zero' });
+      }
+
       const product = await Product.findById(item.productId)
         .populate('brand', 'name')
         .populate('category', 'name')
@@ -46,13 +59,13 @@ export const createOrderRequest = async (req, res) => {
 
       if (!product) continue;
 
-      // Get dealer price — use MRP (GST inclusive)
-      const pricing = await DealerPricing.findOne({ product: item.productId, isActive: true });
-      const dealerPrice = product.mrp || product.totalAmount || ((pricing?.sellingPrice || product.rateSlabs?.[0]?.rate || 0) * (1 + (product.gst || 0) / 100));
+      // Get dealer price with direct discount (matches product catalog & details)
+      const pricingInfo = await getPricingForProduct(product, models, dealer.dealerType || dealer.type || null);
+      const dealerPrice = pricingInfo.dealerPrice;
       const gstRate     = product.gst || 0;
-      const lineTotal   = dealerPrice * item.quantity;
-      // GST is reverse-calculated (MRP already includes GST)
-      const lineGst     = gstRate > 0 ? lineTotal - lineTotal / (1 + gstRate / 100) : 0;
+      const lineTotal   = Math.round(dealerPrice * qty * 100) / 100;
+      // GST is reverse-calculated (MRP/dealerPrice already includes GST)
+      const lineGst     = gstRate > 0 ? Math.round((lineTotal - lineTotal / (1 + gstRate / 100)) * 100) / 100 : 0;
 
       grossAmount += lineTotal;
       totalGst    += lineGst;
@@ -62,7 +75,7 @@ export const createOrderRequest = async (req, res) => {
         productCode: product.productCode || '',
         productName: product.itemName    || '',
         HSNCode:     product.HSNCode     || '',
-        quantity:    item.quantity,
+        quantity:    qty,
         unit:        product.unit        || '',
         dealerPrice,
         gst:         gstRate,
@@ -140,18 +153,23 @@ export const getMyOrderRequests = async (req, res) => {
       DealerOrderRequest.countDocuments(query),
     ]);
 
-    // Attach linked SalesOrder summaries
-    const enriched = await Promise.all(
-      requests.map(async (req) => {
-        let linkedSOs = [];
-        if (req.salesOrders?.length) {
-          linkedSOs = await SalesOrder.find({ _id: { $in: req.salesOrders } })
-            .select('orderNumber status totalAmount orderDate products')
-            .lean();
-        }
-        return { ...req, linkedSalesOrders: linkedSOs };
-      })
-    );
+    // Batch-fetch linked SalesOrder summaries in 1 query instead of N queries
+    const allSoIds = [...new Set(
+      requests.flatMap((r) => (r.salesOrders || []).map((id) => String(id)))
+    )];
+    const soDocs = allSoIds.length > 0
+      ? await SalesOrder.find({ _id: { $in: allSoIds } })
+          .select('orderNumber status totalAmount orderDate products')
+          .lean()
+      : [];
+    const soMap = new Map(soDocs.map((so) => [String(so._id), so]));
+
+    const enriched = requests.map((reqDoc) => ({
+      ...reqDoc,
+      linkedSalesOrders: (reqDoc.salesOrders || [])
+        .map((id) => soMap.get(String(id)))
+        .filter(Boolean),
+    }));
 
     return res.json({
       success: true,

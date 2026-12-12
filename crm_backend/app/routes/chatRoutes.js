@@ -56,11 +56,18 @@ const upload = multer({
   }
 });
 
+const requireNonDealer = (req, res, next) => {
+  if (req.user?.role === 'dealer') {
+    return res.status(403).json({ success: false, message: 'Access denied' });
+  }
+  next();
+};
+
 // Conversation routes
 router.post('/conversations', createConversation);
 router.get('/conversations', getConversations);
 router.get('/conversations/:id', getConversation);
-router.patch('/conversations/:id/resolve', markResolved);
+router.patch('/conversations/:id/resolve', requireNonDealer, markResolved);
 
 // Message routes
 router.get('/conversations/:id/messages', getMessages);
@@ -88,7 +95,7 @@ router.post('/conversations/:id/messages', (req, res, next) => {
 router.post('/conversations/:id/ai-response', getAIResponse);
 router.post('/conversations/:id/submit-issue', submitIssue);
 router.post('/conversations/:id/submit-return', submitReturnRequest);
-router.post('/conversations/:id/create-credit-note', createCreditNoteFromConversation);
+router.post('/conversations/:id/create-credit-note', requireNonDealer, createCreditNoteFromConversation);
 
 export default router;
 

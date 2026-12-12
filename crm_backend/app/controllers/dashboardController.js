@@ -40,7 +40,7 @@ export const getDashboardStats = async (req, res) => {
     ]);
 
     const pointsAgg = await DealerInvoice.aggregate([
-      { $match: { dealer: dealerId, totalPoints: { $gt: 0 } } },
+      { $match: { dealer: dealerId, isDeleted: { $ne: true }, isDraft: { $ne: true }, totalPoints: { $gt: 0 } } },
       { $group: { _id: null, totalPoints: { $sum: '$totalPoints' } } }
     ]);
     const totalPoints = pointsAgg[0]?.totalPoints || 0;
@@ -93,10 +93,14 @@ export const getRecentInvoices = async (req, res) => {
     if (!dealer) return res.status(404).json({ success: false, message: 'Dealer not found' });
 
     const limit = parseInt(req.query.limit) || 5;
-    const invoices = await DealerInvoice.find({ dealer: dealer._id })
+    const invoices = await DealerInvoice.find({
+      dealer: dealer._id,
+      isDeleted: { $ne: true },
+      isDraft: { $ne: true },
+    })
       .sort({ invoiceDate: -1 })
       .limit(limit)
-      .select('invoiceNumber invoiceDate totalAmount paymentStatus')
+      .select('invoiceNumber invoiceDate dueDate totalAmount paidAmount paymentStatus')
       .lean();
 
     res.json({ success: true, invoices });

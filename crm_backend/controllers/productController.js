@@ -1676,6 +1676,9 @@ export const setOpeningStock = async (req, res) => {
         { productId: product._id, warehouseId: defaultWarehouse._id }
       ], req.dbConnection);
 
+      const { emitStockUpdate } = await import('../utils/stockEventBus.js');
+      emitStockUpdate(req.dbConnection, [product._id]);
+
       return res.json({
         success: true,
         message: "Opening stock updated successfully",

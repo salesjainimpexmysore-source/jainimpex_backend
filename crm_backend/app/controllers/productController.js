@@ -8,7 +8,7 @@ import { categorySchema } from '../../models/Category.js';
 import { subcategorySchema } from '../../models/Subcategory.js';
 import { extendedSubcategorySchema } from '../../models/ExtendedSubcategory.js';
 import { brandSchema } from '../../models/Brand.js';
-import { buildProductSearchConditions } from '../../utils/productSearch.js';
+import { buildProductSearchConditions, buildSeparatorInsensitivePattern } from '../../utils/productSearch.js';
 
 // ── Model helper (company-specific connection) ────────────────────────────────
 const getModels = (db) => ({
@@ -126,7 +126,7 @@ async function calcAvailableStock(productId, models) {
 }
 
 // ── Pricing helper ────────────────────────────────────────────────────────────
-async function getPricingForProduct(product, models, dealerType = null) {
+export async function getPricingForProduct(product, models, dealerType = null) {
   const { DealerPricing, DiscountMapping } = models;
 
   const dealerPricing = await DealerPricing.findOne({ product: product._id, isActive: true });
@@ -219,7 +219,6 @@ async function getPricingForProduct(product, models, dealerType = null) {
     mrp:                  Math.round(mrp * 100) / 100,
     dealerPrice:          Math.round(dealerPrice * 100) / 100,
     originalDealerPrice:  Math.round(mrp * 100) / 100, // MRP before discount (GST inclusive)
-    purchasePrice:        dealerPricing?.purchasePrice || 0,
     hasOffer:             directDiscountPct > 0,
     discountPercentage:   directDiscountPct,
     directDiscountPercentage: directDiscountPct,
@@ -263,11 +262,25 @@ export const getProductsForDealer = async (req, res) => {
     // Merge with user-supplied filters
     const filter = { ...permFilter };
 
+    const searchPattern = buildSeparatorInsensitivePattern(search);
     const searchOr = buildProductSearchConditions(search, [
       'productCode',
       'itemName',
+      'aliasName',
+      'HSNCode',
       'description',
     ]);
+    if (searchPattern) {
+      const { Category, Subcategory, Brand } = models;
+      const [matchingBrands, matchingCategories, matchingSubcategories] = await Promise.all([
+        Brand.find({ name: { $regex: searchPattern, $options: 'i' } }).select('_id').lean(),
+        Category.find({ name: { $regex: searchPattern, $options: 'i' } }).select('_id').lean(),
+        Subcategory.find({ name: { $regex: searchPattern, $options: 'i' } }).select('_id').lean(),
+      ]);
+      if (matchingBrands.length) searchOr.push({ brand: { $in: matchingBrands.map(b => b._id) } });
+      if (matchingCategories.length) searchOr.push({ category: { $in: matchingCategories.map(c => c._id) } });
+      if (matchingSubcategories.length) searchOr.push({ subcategory: { $in: matchingSubcategories.map(s => s._id) } });
+    }
     if (searchOr.length > 0) {
       // Merge with existing permission $or via $and so search cannot broaden access.
       if (filter.$or) {
@@ -278,13 +291,17 @@ export const getProductsForDealer = async (req, res) => {
       }
     }
 
-    // Additional user-supplied filters (only if within allowed scope)
-    if (category)    filter.category    = category;
-    if (subcategory) filter.subcategory = subcategory;
-    if (brand)       filter.brand       = brand;
+    // Additional user-supplied filters combined via $and so they cannot override permFilter
+    const extraFilters = [];
+    if (category)    extraFilters.push({ category });
+    if (subcategory) extraFilters.push({ subcategory });
+    if (brand)       extraFilters.push({ brand });
+    if (extraFilters.length > 0) {
+      filter.$and = [...(filter.$and || []), ...extraFilters];
+    }
 
-    const pageNum  = Math.max(1, parseInt(page));
-    const limitNum = Math.min(50, Math.max(1, parseInt(limit)));
+    const pageNum  = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.min(50, Math.max(1, parseInt(limit, 10) || 20));
     const skip     = (pageNum - 1) * limitNum;
 
     const [products, total] = await Promise.all([
@@ -301,21 +318,112 @@ export const getProductsForDealer = async (req, res) => {
 
     console.log(`📦 Products query - company: ${req.company}, found: ${products.length}, total: ${total}, db: ${req.dbConnection.name}`);
 
-    // Enrich with pricing + stock
-    const enriched = await Promise.all(
-      products.map(async (product) => {
-        const [pricing, availableStock] = await Promise.all([
-          getPricingForProduct(product, models, dealer.dealerType),
-          calcAvailableStock(product._id, models),
-        ]);
-        return {
-          ...product,
-          ...pricing,
-          availableStock,
-          isOutOfStock: availableStock <= 0,
-        };
-      })
-    );
+    // Batch-enrich pricing + stock in 3 queries instead of 3*N queries
+    const { DealerPricing, DiscountMapping, StockMovement } = models;
+    const productIds = products.map((p) => p._id);
+    const brandIds = [...new Set(products.map((p) => String(p.brand?._id || p.brand || '')).filter(Boolean))];
+    const categoryIds = [...new Set(products.map((p) => String(p.category?._id || p.category || '')).filter(Boolean))];
+    const subcategoryIds = [...new Set(products.map((p) => String(p.subcategory?._id || p.subcategory || '')).filter(Boolean))];
+
+    const now = new Date();
+    const orDiscountConds = [{ targetType: 'product', product: { $in: productIds } }];
+    if (brandIds.length) orDiscountConds.push({ targetType: 'brand', brand: { $in: brandIds } });
+    if (categoryIds.length) orDiscountConds.push({ targetType: 'category', category: { $in: categoryIds } });
+    if (subcategoryIds.length) orDiscountConds.push({ targetType: 'subcategory', subcategory: { $in: subcategoryIds } });
+
+    const batchDiscountQuery = {
+      mappingType: 'sales',
+      status: 'Approved',
+      isActive: true,
+      validFrom: { $lte: now },
+      validTo: { $gte: now },
+      $or: orDiscountConds,
+    };
+    if (dealer.dealerType) {
+      batchDiscountQuery.$and = [{
+        $or: [
+          { applicableDealerTypes: { $size: 0 } },
+          { applicableDealerTypes: { $exists: false } },
+          { applicableDealerTypes: dealer.dealerType },
+        ],
+      }];
+    }
+
+    const [pricingDocs, discountDocs, stockAggRows] = productIds.length
+      ? await Promise.all([
+          DealerPricing.find({ product: { $in: productIds }, isActive: true }).lean(),
+          DiscountMapping.find(batchDiscountQuery).lean(),
+          StockMovement.aggregate([
+            { $match: { productId: { $in: productIds } } },
+            {
+              $group: {
+                _id: { productId: '$productId', warehouseId: '$warehouseId' },
+                netStock: {
+                  $sum: {
+                    $cond: [{ $eq: ['$type', 'IN'] }, '$quantity', { $multiply: ['$quantity', -1] }],
+                  },
+                },
+              },
+            },
+          ]),
+        ])
+      : [[], [], []];
+
+    const pricingMap = new Map(pricingDocs.map((dp) => [String(dp.product), dp]));
+    const stockByProduct = new Map();
+    for (const row of stockAggRows) {
+      const pid = String(row._id.productId);
+      stockByProduct.set(pid, (stockByProduct.get(pid) || 0) + Math.max(0, Number(row.netStock || 0)));
+    }
+
+    const enriched = products.map((product) => {
+      const pid = String(product._id);
+      const dp = pricingMap.get(pid);
+      const mrp = dp
+        ? (product.mrp || dp.mrp || product.totalAmount || (dp.sellingPrice * (1 + (product.gst || 0) / 100)))
+        : (product.mrp || product.totalAmount || (product.rateSlabs?.length > 0 ? product.rateSlabs[0].rate * (1 + (product.gst || 0) / 100) : 0));
+
+      const pBrand = String(product.brand?._id || product.brand || '');
+      const pCat = String(product.category?._id || product.category || '');
+      const pSub = String(product.subcategory?._id || product.subcategory || '');
+
+      let directDiscountPct = 0;
+      let appliedDiscount = null;
+      for (const d of discountDocs) {
+        const matches =
+          (d.targetType === 'product' && String(d.product) === pid) ||
+          (d.targetType === 'brand' && pBrand && String(d.brand) === pBrand) ||
+          (d.targetType === 'category' && pCat && String(d.category) === pCat) ||
+          (d.targetType === 'subcategory' && pSub && String(d.subcategory) === pSub);
+        if (!matches) continue;
+        if ((d.discountType === 'direct' || d.discountType === 'both') && d.directDiscountPercentage > directDiscountPct) {
+          directDiscountPct = d.directDiscountPercentage;
+          appliedDiscount = {
+            discountId: d._id,
+            discountPercentage: d.directDiscountPercentage,
+            level: 'Direct',
+            validFrom: d.validFrom,
+            validTo: d.validTo,
+          };
+        }
+      }
+
+      const dealerPrice = directDiscountPct > 0 ? mrp * (1 - directDiscountPct / 100) : mrp;
+      const availableStock = Math.max(0, Math.round(stockByProduct.get(pid) || 0));
+
+      return {
+        ...product,
+        mrp: Math.round(mrp * 100) / 100,
+        dealerPrice: Math.round(dealerPrice * 100) / 100,
+        originalDealerPrice: Math.round(mrp * 100) / 100,
+        hasOffer: directDiscountPct > 0,
+        discountPercentage: directDiscountPct,
+        directDiscountPercentage: directDiscountPct,
+        discount: appliedDiscount,
+        availableStock,
+        isOutOfStock: availableStock <= 0,
+      };
+    });
 
     res.json({
       success: true,
@@ -402,10 +510,10 @@ export const getProductsByCategoryForDealer = async (req, res) => {
     if (!dealer) return res.status(404).json({ success: false, message: 'Dealer not found' });
 
     const permFilter = await buildPermissionFilter(dealer, models);
-    const filter = { ...permFilter, category: categoryId };
+    const filter = { $and: [permFilter, { category: categoryId }] };
 
-    const pageNum  = Math.max(1, parseInt(page));
-    const limitNum = Math.min(50, Math.max(1, parseInt(limit)));
+    const pageNum  = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.min(50, Math.max(1, parseInt(limit, 10) || 20));
     const skip     = (pageNum - 1) * limitNum;
 
     const [products, total] = await Promise.all([
@@ -447,10 +555,10 @@ export const getProductsByBrandForDealer = async (req, res) => {
     if (!dealer) return res.status(404).json({ success: false, message: 'Dealer not found' });
 
     const permFilter = await buildPermissionFilter(dealer, models);
-    const filter = { ...permFilter, brand: brandId };
+    const filter = { $and: [permFilter, { brand: brandId }] };
 
-    const pageNum  = Math.max(1, parseInt(page));
-    const limitNum = Math.min(50, Math.max(1, parseInt(limit)));
+    const pageNum  = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.min(50, Math.max(1, parseInt(limit, 10) || 20));
     const skip     = (pageNum - 1) * limitNum;
 
     const [products, total] = await Promise.all([
@@ -473,5 +581,55 @@ export const getProductsByBrandForDealer = async (req, res) => {
   } catch (error) {
     console.error('Error getting products by brand:', error);
     res.status(500).json({ success: false, message: 'Error fetching products', error: error.message });
+  }
+};
+
+// ── GET /api/app/products/filters ─────────────────────────────────────────────
+export const getProductFiltersForDealer = async (req, res) => {
+  try {
+    const models = getModels(req.dbConnection);
+    const { Product, Dealer } = models;
+    const { brandId, categoryId } = req.query;
+
+    const dealer = await Dealer.findOne({ code: req.user.username })
+      .populate('allowedBrands', '_id')
+      .populate('allowedCategories', '_id')
+      .populate('allowedSubcategories', '_id');
+
+    if (!dealer) return res.status(404).json({ success: false, message: 'Dealer not found' });
+
+    const permFilter = await buildPermissionFilter(dealer, models);
+    const extra = [];
+    if (brandId) extra.push({ brand: brandId });
+    if (categoryId) extra.push({ category: categoryId });
+    const filter = extra.length > 0 ? { $and: [permFilter, ...extra] } : permFilter;
+
+    const rows = await Product.find(filter)
+      .select('brand category subcategory')
+      .populate('brand', 'name')
+      .populate('category', 'name')
+      .populate('subcategory', 'name')
+      .lean();
+
+    const brandsMap = new Map();
+    const catsMap = new Map();
+    const subsMap = new Map();
+
+    for (const r of rows) {
+      if (r.brand?._id) brandsMap.set(String(r.brand._id), { _id: r.brand._id, name: r.brand.name });
+      if (r.category?._id) catsMap.set(String(r.category._id), { _id: r.category._id, name: r.category.name });
+      if (r.subcategory?._id) subsMap.set(String(r.subcategory._id), { _id: r.subcategory._id, name: r.subcategory.name });
+    }
+
+    const byName = (a, b) => String(a.name || '').localeCompare(String(b.name || ''));
+    return res.json({
+      success: true,
+      brands: [...brandsMap.values()].sort(byName),
+      categories: [...catsMap.values()].sort(byName),
+      subcategories: [...subsMap.values()].sort(byName),
+    });
+  } catch (error) {
+    console.error('Error getting product filters:', error);
+    return res.status(500).json({ success: false, message: 'Server error while fetching filters' });
   }
 };

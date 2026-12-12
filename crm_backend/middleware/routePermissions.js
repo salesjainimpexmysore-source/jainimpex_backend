@@ -209,6 +209,26 @@ const resolveRoutePermission = (req) => {
     }
   }
 
+  if (prefix === 'stock') {
+    const sub = segments[1] || '';
+    if (
+      sub === 'stream'
+      || sub === 'by-products'
+      || (req.method === 'GET' && !sub && (req.query?.summary === 'true' || req.query?.summary === true))
+    ) {
+      return [
+        'stock',
+        'sales.order.dashboard',
+        'sales.orders.view',
+        'sales.orders.create',
+        'sales.orders.update',
+        'invoice',
+        'invoices.view',
+        'invoices.create'
+      ];
+    }
+  }
+
   return defaultPermission;
 };
 

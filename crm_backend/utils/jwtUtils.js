@@ -4,7 +4,7 @@ import jwt from 'jsonwebtoken';
 const JWT_SECRET = process.env.JWT_SECRET || 'your-fallback-secret-key-for-development-only';
 const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '30d'; // 30 days for persistent login
 
-export const generateToken = (userId, company, sessionId = null) => {
+export const generateToken = (userId, company, sessionId = null, expiresIn = null) => {
   if (!JWT_SECRET) {
     throw new Error('JWT_SECRET is not defined');
   }
@@ -24,7 +24,7 @@ export const generateToken = (userId, company, sessionId = null) => {
     payload.sessionId = sessionId;
   }
 
-  return jwt.sign(payload, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN });
+  return jwt.sign(payload, JWT_SECRET, { expiresIn: expiresIn || JWT_EXPIRES_IN });
 };
 
 export const verifyToken = (token) => {

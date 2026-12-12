@@ -1,6 +1,8 @@
 import express from 'express';
 import {
   getStock,
+  getStockByProducts,
+  streamStockUpdates,
   getStockHistory,
   getStockAlerts,
   getInventoryRiskSummary,
@@ -36,6 +38,8 @@ router.get('/debug-transfers', requireRole(['super_admin']), debugTransfers);
 router.post('/recalculate-balances-test', requireRole(['super_admin']), recalculateStockBalances);
 
 router.get('/', logActivity("Stock Management", "Viewed stock list", "READ"), getStock);
+router.get('/stream', streamStockUpdates);
+router.post('/by-products', getStockByProducts);
 router.get('/alerts', logActivity("Stock Management", "Viewed stock alerts", "READ"), getStockAlerts);
 router.get('/risk/summary', logActivity("Stock Management", "Viewed inventory risk summary", "READ"), getInventoryRiskSummary);
 router.get('/warehouses', logActivity("Stock Management", "Viewed warehouses", "READ"), getWarehouses);

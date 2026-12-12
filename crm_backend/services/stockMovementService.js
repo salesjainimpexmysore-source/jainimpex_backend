@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 import { stockMovementSchema, stockMutationLockSchema } from '../models/Stock.js';
 import { grnSchema } from '../models/GRN.js';
 import { salesOrderSchema } from '../models/SalesOrder.js';
+import { emitStockUpdate } from '../utils/stockEventBus.js';
 
 const getModels = (dbConnection) => {
   if (!dbConnection) {
@@ -172,7 +173,9 @@ class StockMovementService {
     }
 
     if (documents.length === 0) return [];
-    return StockMovement.insertMany(documents, { session });
+    const inserted = await StockMovement.insertMany(documents, { session });
+    emitStockUpdate(dbConnection, documents.map((d) => d.productId));
+    return inserted;
   }
   /**
    * Create stock movement entries for a GRN
@@ -302,6 +305,7 @@ class StockMovementService {
         await activeSession.commitTransaction();
       }
       await this.recalculateBalances(dbConnection, ownsSession ? null : activeSession);
+      emitStockUpdate(dbConnection, movements.map((m) => m.productId));
       return result.deletedCount;
     } catch (error) {
       if (ownsSession && activeSession.inTransaction()) {

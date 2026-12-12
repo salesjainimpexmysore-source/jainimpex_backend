@@ -442,6 +442,13 @@ export const approveStockAdjustment = async (req, res) => {
     await session.commitTransaction();
 
     try {
+      const { emitStockUpdate } = await import('../utils/stockEventBus.js');
+      emitStockUpdate(req.dbConnection, (adjustment.items || []).map((item) => item.productId));
+    } catch {
+      // Ignore notification errors
+    }
+
+    try {
       const StockArrivalService = (await import('../services/stockArrivalService.js')).default;
       await StockArrivalService.refreshStockKeys(
         (adjustment.items || []).map((item) => ({
@@ -962,6 +969,13 @@ export const deleteStockAdjustment = async (req, res) => {
     }
 
     await session.commitTransaction();
+
+    try {
+      const { emitStockUpdate } = await import('../utils/stockEventBus.js');
+      emitStockUpdate(req.dbConnection, affectedProducts.map((p) => p.productId));
+    } catch {
+      // Ignore notification errors
+    }
 
     try {
       const StockArrivalService = (await import('../services/stockArrivalService.js')).default;

@@ -79,42 +79,56 @@ export const createConversation = async (req, res) => {
 export const getConversations = async (req, res) => {
   try {
     const { ChatConversation, Dealer } = getModels(req.dbConnection);
-    const { status, type, limit = 50, page = 1 } = req.query;
+    const { status, type, search, limit = 100, page = 1 } = req.query;
     const query = {};
 
     // If dealer, only show their conversations
     if (req.user.role === 'dealer') {
       const dealer = await Dealer.findOne({ code: req.user.username });
-      if (dealer) {
-        query.dealer = dealer._id;
+      if (!dealer) {
+        return res.json({ success: true, conversations: [], pagination: { page: 1, limit: parseInt(limit) || 100, total: 0, pages: 0 } });
       }
+      query.dealer = dealer._id;
     }
 
-    if (status) {
+    if (status && status !== 'all') {
       query.status = status;
     }
-    if (type) {
+    if (type && type !== 'all') {
       query.type = type;
     }
+    if (search && String(search).trim()) {
+      const rx = new RegExp(String(search).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      query.$or = [
+        { dealerName: rx },
+        { dealerCode: rx },
+        { lastMessage: rx },
+        { 'collectedInfo.orderNumber': rx },
+        { 'collectedInfo.invoiceNumber': rx },
+      ];
+    }
 
-    const skip = (parseInt(page) - 1) * parseInt(limit);
+    const parsedLimit = Math.min(200, Math.max(1, parseInt(limit) || 100));
+    const parsedPage = Math.max(1, parseInt(page) || 1);
+    const skip = (parsedPage - 1) * parsedLimit;
 
-    const conversations = await ChatConversation.find(query)
-      .populate('dealer', 'name code')
-      .sort({ createdAt: -1 })
-      .limit(parseInt(limit))
-      .skip(skip);
-
-    const total = await ChatConversation.countDocuments(query);
+    const [conversations, total] = await Promise.all([
+      ChatConversation.find(query)
+        .populate('dealer', 'name code')
+        .sort({ lastMessageAt: -1, updatedAt: -1, createdAt: -1 })
+        .limit(parsedLimit)
+        .skip(skip),
+      ChatConversation.countDocuments(query),
+    ]);
 
     res.json({
       success: true,
       conversations,
       pagination: {
-        page: parseInt(page),
-        limit: parseInt(limit),
+        page: parsedPage,
+        limit: parsedLimit,
         total,
-        pages: Math.ceil(total / parseInt(limit))
+        pages: Math.ceil(total / parsedLimit),
       }
     });
   } catch (error) {
@@ -138,9 +152,10 @@ export const getConversation = async (req, res) => {
     // If dealer, only allow access to their conversations
     if (req.user.role === 'dealer') {
       const dealer = await Dealer.findOne({ code: req.user.username });
-      if (dealer) {
-        query.dealer = dealer._id;
+      if (!dealer) {
+        return res.status(403).json({ success: false, message: 'Access denied' });
       }
+      query.dealer = dealer._id;
     }
 
     const conversation = await ChatConversation.findOne(query)
@@ -183,6 +198,13 @@ export const getMessages = async (req, res) => {
         success: false,
         message: 'Conversation not found'
       });
+    }
+
+    if (req.user.role === 'dealer') {
+      const dealer = await Dealer.findOne({ code: req.user.username });
+      if (!dealer || conversation.dealer.toString() !== dealer._id.toString()) {
+        return res.status(403).json({ success: false, message: 'Access denied' });
+      }
     }
 
     // Check if dealer can access this conversation
@@ -263,9 +285,17 @@ export const sendMessage = async (req, res) => {
       });
     }
 
-    // Check if dealer can access this conversation (skip for AI/system messages)
-    const isDealer = req.user.role === 'dealer' && !isAI;
-    if (isDealer) {
+    if (req.user.role === 'dealer') {
+      const dealer = await Dealer.findOne({ code: req.user.username });
+      if (!dealer || conversation.dealer.toString() !== dealer._id.toString()) {
+        return res.status(403).json({ success: false, message: 'Access denied' });
+      }
+    }
+
+    // Check if dealer can access this conversation (never allow client-spoofed isAI bypass)
+    const senderIsDealer = req.user.role === 'dealer';
+    if (senderIsDealer) {
+      isAI = false;
       const dealer = await Dealer.findOne({ code: req.user.username });
       if (!dealer || conversation.dealer.toString() !== dealer._id.toString()) {
         return res.status(403).json({
@@ -282,10 +312,10 @@ export const sendMessage = async (req, res) => {
       type: imageUrl ? 'image' : type,
       image: imageUrl,
       imageUrl: imageUrl,
-      isDealer: isDealer && !isAI,
-      isAI: isAI,
-      sender: (isDealer && !isAI) ? undefined : (req.user ? req.user._id : undefined),
-      senderName: (isDealer && !isAI) ? undefined : (req.user ? req.user.name : 'AI Assistant')
+      isDealer: senderIsDealer && !isAI,
+      isAI: Boolean(isAI),
+      sender: (senderIsDealer && !isAI) ? undefined : (req.user ? req.user._id : undefined),
+      senderName: (senderIsDealer && !isAI) ? undefined : (req.user ? req.user.name : 'AI Assistant')
     });
 
     // Update conversation
@@ -302,7 +332,7 @@ export const sendMessage = async (req, res) => {
     await conversation.save();
 
     // Send notification to dealer if message is from web/admin (not from dealer and not AI)
-    if (!isDealer && !isAI && req.user && req.user.role !== 'dealer') {
+    if (!senderIsDealer && !isAI && req.user) {
       try {
         await Notification.create({
           dealer: conversation.dealer,
@@ -340,7 +370,7 @@ export const sendMessage = async (req, res) => {
 // @access  Protected (Dealer)
 export const getAIResponse = async (req, res) => {
   try {
-    const { ChatConversation, ChatMessage, Dealer, SalesOrder, DealerInvoice } = getModels(req.dbConnection);
+    const { ChatConversation, ChatMessage, Dealer, SalesOrder, DealerInvoice, CreditNote, Product } = getModels(req.dbConnection);
     const { id } = req.params;
     const { message, context = {} } = req.body;
 
@@ -351,6 +381,13 @@ export const getAIResponse = async (req, res) => {
         success: false,
         message: 'Conversation not found'
       });
+    }
+
+    if (req.user.role === 'dealer') {
+      const dealer = await Dealer.findOne({ code: req.user.username });
+      if (!dealer || conversation.dealer.toString() !== dealer._id.toString()) {
+        return res.status(403).json({ success: false, message: 'Access denied' });
+      }
     }
 
     // Check if dealer can access this conversation
@@ -375,7 +412,7 @@ export const getAIResponse = async (req, res) => {
     const dealerId = dealer?._id;
 
     // Pass db models to AI response generator so it uses the correct company DB
-    const aiMessage = await generateAIResponse(message, conversation, context, recentMessages, dealerId, { SalesOrder, DealerInvoice });
+    const aiMessage = await generateAIResponse(message, conversation, context, recentMessages, dealerId, { Dealer, SalesOrder, DealerInvoice, CreditNote, Product });
 
     // Save AI message
     const chatMessage = await ChatMessage.create({
@@ -673,15 +710,66 @@ function detectIssueType(message, existingIssueType) {
   if (lower.includes('other complaint') || lower.includes('other issue')) {
     return 'other_complaint';
   }
+  if (lower.includes('not as described') || lower.includes('size mismatch') || lower.includes('color mismatch') || lower.includes('expired product') || lower.includes('other return') || lower.includes('return request') || lower.includes('want to return') || lower.includes('exchange')) {
+    return 'return_request';
+  }
+  if (lower.includes('order status') || lower.includes('delivery status') || lower.includes('track') || lower.includes('where is my order') || lower.includes('dispatch') || lower.includes('shipped')) {
+    return 'order_status';
+  }
+  if (lower.includes('account balance') || lower.includes('outstanding') || lower.includes('ledger') || lower.includes('statement') || lower.includes('credit limit') || lower.includes('credit days') || lower.includes('due amount') || lower.includes('advance balance')) {
+    return 'account_balance';
+  }
+  if (lower.includes('payment query') || lower.includes('payment') || lower.includes('overdue') || lower.includes('upi') || lower.includes('neft') || lower.includes('rtgs') || lower.includes('cheque')) {
+    return 'payment_query';
+  }
+  if (lower.includes('credit note') || lower.includes('refund')) {
+    return 'credit_note_query';
+  }
+  if (lower.includes('point') || lower.includes('reward') || lower.includes('loyalty') || lower.includes('scheme')) {
+    return 'points_query';
+  }
+  if (lower.includes('product info') || lower.includes('product information') || lower.includes('price') || lower.includes('mrp') || lower.includes('rate') || lower.includes('stock') || lower.includes('discount') || lower.includes('catalog')) {
+    return 'product_info';
+  }
+  if (lower.includes('invoice issue')) {
+    return 'billing_error';
+  }
   
   return null;
+}
+
+async function fetchRecentOrdersForPicker(SalesOrder, dealerId, excludeCancelled = false) {
+  if (!dealerId || !SalesOrder) return [];
+  try {
+    const query = { dealer: dealerId };
+    if (excludeCancelled) {
+      query.status = { $ne: 'Cancelled' };
+    }
+    const recent = await SalesOrder.find(query)
+      .sort({ orderDate: -1 })
+      .limit(5)
+      .lean();
+    return recent.map(o => ({
+      orderId: o._id.toString(),
+      orderNumber: o.orderNumber,
+      orderDate: o.orderDate,
+      status: o.status,
+      totalAmount: o.totalAmount || 0,
+      itemCount: (o.products || []).length,
+    }));
+  } catch (e) {
+    return [];
+  }
 }
 
 // Simple AI response generator (replace with actual AI service)
 async function generateAIResponse(userMessage, conversation, context, recentMessages = [], dealerId, models = {}) {
   // Use passed models (company-specific) or fall back to module-level imports
-  const SalesOrder   = models.SalesOrder   || null;
+  const Dealer        = models.Dealer        || null;
+  const SalesOrder    = models.SalesOrder    || null;
   const DealerInvoice = models.DealerInvoice || null;
+  const CreditNote    = models.CreditNote    || null;
+  const Product       = models.Product       || null;
   const lowerMessage = userMessage.toLowerCase();
   let response = '';
   let extractedInfo = {};
@@ -831,24 +919,32 @@ async function generateAIResponse(userMessage, conversation, context, recentMess
       // Fetch last 5 delivered orders for selection
       if (dealerId && SalesOrder) {
         try {
-          const delivered = await SalesOrder.find({ dealer: dealerId, status: 'Delivered' })
+          let candidateOrders = await SalesOrder.find({ dealer: dealerId, status: 'Delivered' })
             .sort({ orderDate: -1 })
             .limit(5)
             .populate('products.product', 'itemName productCode')
             .lean();
-          if (delivered.length > 0) {
+          if (candidateOrders.length === 0) {
+            candidateOrders = await SalesOrder.find({ dealer: dealerId, status: { $ne: 'Cancelled' } })
+              .sort({ orderDate: -1 })
+              .limit(5)
+              .populate('products.product', 'itemName productCode')
+              .lean();
+          }
+          if (candidateOrders.length > 0) {
             needsOrderSelection = true;
-            recentOrders = delivered.map(o => ({
+            recentOrders = candidateOrders.map(o => ({
               orderId: o._id.toString(),
               orderNumber: o.orderNumber,
               orderDate: o.orderDate,
+              status: o.status,
               totalAmount: o.totalAmount,
               productCount: o.products?.length || 0,
             }));
-            response = `I understand you have a ${currentIssueType.replace(/_/g, ' ')} issue. Please select the order it relates to:`;
+            response = `I understand you have a ${currentIssueType.replace(/_/g, ' ')} issue. Please tap the order it relates to:`;
           } else {
             needsOrderNumber = true;
-            response = `I understand you have a ${currentIssueType.replace(/_/g, ' ')} issue. I couldn't find any delivered orders in your account. Could you please provide your order number?`;
+            response = `I understand you have a ${currentIssueType.replace(/_/g, ' ')} issue. I couldn't find any orders in your account. Could you please provide your order number?`;
           }
         } catch (e) {
           needsOrderNumber = true;
@@ -900,10 +996,10 @@ async function generateAIResponse(userMessage, conversation, context, recentMess
             response = `I couldn't find order "${orderRef}". Please double-check the order number.`;
           }
         }
-      } else if (order.status !== 'Delivered') {
-        response = `I found your order ${order.orderNumber}, but it shows status "${order.status}". For ${currentIssueType.replace(/_/g, ' ')} issues, the order must be delivered. Please contact us once your order is delivered.`;
+      } else if (order.status === 'Cancelled') {
+        response = `Order ${order.orderNumber} is marked as Cancelled. Please select another order.`;
       } else {
-        // Order is delivered — show products for selection
+        // Show products from the selected order for 1-tap selection
         if (!hasSelectedProduct) {
           needsProductSelection = true;
           products = order.products.map(p => ({
@@ -1079,11 +1175,14 @@ async function generateAIResponse(userMessage, conversation, context, recentMess
           : null;
         const errors = checkBillingErrors(invoice, order);
         if (errors.length === 0) {
-          response = `I've checked invoice ${invoice.invoiceNumber} and everything looks correct. Is there a specific discrepancy you noticed?`;
-          if (hasDescription && (lowerMessage.includes('wrong') || lowerMessage.includes('error') || lowerMessage.includes('mistake'))) {
+          const total = Number(invoice.totalAmount || invoice.grandTotal || 0).toFixed(2);
+          const paid = Number(invoice.paidAmount || 0).toFixed(2);
+          const payStatus = invoice.paymentStatus || 'Unpaid';
+          response = `I checked invoice ${invoice.invoiceNumber} — Total: ₹${total}, Paid: ₹${paid}, Status: ${payStatus}. The line-item math matches your order.\n\nCould you tell me the exact discrepancy you noticed (e.g. rate, discount, GST, or quantity)?`;
+          if (hasDescription && (lowerMessage.includes('wrong') || lowerMessage.includes('error') || lowerMessage.includes('mistake') || lowerMessage.includes('rate') || lowerMessage.includes('discount') || lowerMessage.includes('gst') || lowerMessage.includes('quantity'))) {
             needsLiveChat = true;
             extractedInfo.needsLiveChat = true;
-            response = "I understand your concern. Let me connect you with our billing team who can review this in detail.";
+            response = `I checked invoice ${invoice.invoiceNumber} (Total: ₹${total}, Status: ${payStatus}). Since you noticed a specific discrepancy ("${userMessage}"), let me connect you with our billing team who can review and correct this in detail.`;
           }
         } else {
           extractedInfo.billingErrors = errors;
@@ -1093,23 +1192,285 @@ async function generateAIResponse(userMessage, conversation, context, recentMess
       }
     }
   }
+  // Handle order status / delivery tracking
+  else if (currentIssueType === 'order_status') {
+    if (context.selectedOrderId && !extractedInfo.orderNumber) {
+      extractedInfo.orderNumber = context.selectedOrderNumber || context.selectedOrderId;
+      extractedInfo.selectedOrderId = context.selectedOrderId;
+    }
+    const hasOrderRef = !!(extractedInfo.orderNumber || extractedInfo.selectedOrderId);
+
+    if (!hasOrderRef) {
+      const recent = await fetchRecentOrdersForPicker(SalesOrder, dealerId, false);
+      if (recent.length > 0) {
+        needsOrderSelection = true;
+        recentOrders = recent;
+        response = 'I can check your order status right away. Please select an order below or type your order number:';
+      } else {
+        response = 'I can check your order status. Could you please share your order number (e.g., SO-2026-0016)?';
+        needsOrderNumber = true;
+      }
+    } else {
+      let order = null;
+      if (extractedInfo.selectedOrderId && SalesOrder) {
+        try {
+          order = await SalesOrder.findOne({ _id: extractedInfo.selectedOrderId, dealer: dealerId }).lean();
+        } catch (e) { /* fall through */ }
+      }
+      if (!order && SalesOrder) {
+        order = await lookupOrder(extractedInfo.orderNumber || extractedInfo.selectedOrderId, dealerId, SalesOrder);
+      }
+
+      if (!order) {
+        const recent = await fetchRecentOrdersForPicker(SalesOrder, dealerId, false);
+        if (recent.length > 0) {
+          needsOrderSelection = true;
+          recentOrders = recent;
+          response = `I couldn't find that order. Please select one of your recent orders below:`;
+        } else {
+          response = `I couldn't find order "${extractedInfo.orderNumber}". Please double-check the order number.`;
+          needsOrderNumber = true;
+        }
+      } else {
+        const orderDate = order.orderDate ? new Date(order.orderDate).toLocaleDateString('en-IN') : 'N/A';
+        const total = Number(order.totalAmount || 0).toFixed(2);
+        const itemCount = (order.products || []).length;
+        const lines = [
+          `Order ${order.orderNumber}`,
+          `• Status: ${order.status || 'Pending'}`,
+          `• Order Date: ${orderDate}`,
+          `• Items: ${itemCount} | Total: ₹${total}`,
+        ];
+        if (order.expectedDeliveryDate) {
+          lines.push(`• Expected Delivery: ${new Date(order.expectedDeliveryDate).toLocaleDateString('en-IN')}`);
+        }
+        if (order.trackingNumber || order.courierName) {
+          lines.push(`• Dispatch: ${[order.courierName, order.trackingNumber].filter(Boolean).join(' — ')}`);
+        }
+        lines.push('\nWould you like to check another order, report a delay, or speak with our support team?');
+        response = lines.join('\n');
+      }
+    }
+  }
+  // Handle return / exchange request
+  else if (currentIssueType === 'return_request') {
+    if (context.selectedOrderId && !extractedInfo.orderNumber) {
+      extractedInfo.orderNumber = context.selectedOrderNumber || context.selectedOrderId;
+      extractedInfo.selectedOrderId = context.selectedOrderId;
+    }
+    const hasOrderRef = !!(extractedInfo.orderNumber || extractedInfo.selectedOrderId);
+
+    if (!hasOrderRef) {
+      const recent = await fetchRecentOrdersForPicker(SalesOrder, dealerId, true);
+      if (recent.length > 0) {
+        needsOrderSelection = true;
+        recentOrders = recent;
+        response = 'I can help you submit a return request. Please select the order containing the item you want to return:';
+      } else {
+        response = 'I can help you with a return request. Please share your order number (e.g., SO-2026-0016) or open Accounts → Return Request.';
+        needsOrderNumber = true;
+      }
+    } else {
+      let order = null;
+      if (extractedInfo.selectedOrderId && SalesOrder) {
+        try {
+          order = await SalesOrder.findOne({ _id: extractedInfo.selectedOrderId, dealer: dealerId })
+            .populate('products.product', 'itemName productCode')
+            .lean();
+        } catch (e) { /* fall through */ }
+      }
+      if (!order && SalesOrder) {
+        order = await lookupOrder(extractedInfo.orderNumber || extractedInfo.selectedOrderId, dealerId, SalesOrder);
+      }
+
+      if (!order) {
+        const recent = await fetchRecentOrdersForPicker(SalesOrder, dealerId, true);
+        if (recent.length > 0) {
+          needsOrderSelection = true;
+          recentOrders = recent;
+          response = `I couldn't find that order. Please select from your recent orders:`;
+        } else {
+          response = `I couldn't find order "${extractedInfo.orderNumber}". Could you please verify the order number?`;
+          needsOrderNumber = true;
+        }
+      } else {
+        const orderProducts = (order.products || []).map(p => ({
+          productId: p.product?._id?.toString() || p.product?.toString(),
+          productName: p.productName || p.product?.itemName || 'Product',
+          productCode: p.productCode || p.product?.productCode || '',
+          quantity: p.quantity,
+        }));
+
+        if (!extractedInfo.selectedProductId && !extractedInfo.productName && orderProducts.length > 0) {
+          needsProductSelection = true;
+          products = orderProducts;
+          response = `I found order ${order.orderNumber}. Please select the product you want to return:`;
+        } else if (!hasImage) {
+          needsImage = true;
+          const prodLabel = extractedInfo.selectedProductName || extractedInfo.productName || 'the product';
+          response = `Got it — return request for "${prodLabel}" from order ${order.orderNumber}. Please upload a clear photo of the item/packaging (or type "no photo" to continue without one).`;
+          if (lowerMessage.includes('no photo') || lowerMessage.includes('skip photo') || lowerMessage.includes('without photo')) {
+            needsImage = false;
+            readyToSubmit = true;
+            response = `Your return request for "${prodLabel}" (Order ${order.orderNumber}) has been noted and is ready to submit to our team for approval.`;
+          }
+        } else {
+          const prodLabel = extractedInfo.selectedProductName || extractedInfo.productName || 'the product';
+          readyToSubmit = true;
+          response = `Thank you! I have your return request details and photo for "${prodLabel}" (Order ${order.orderNumber}). Your request is ready to submit to our support team.`;
+        }
+      }
+    }
+  }
+  // Handle account balance / credit limit / ledger queries
+  else if (currentIssueType === 'account_balance') {
+    if (dealerId && Dealer) {
+      try {
+        const dealer = await Dealer.findById(dealerId).lean();
+        const invoices = DealerInvoice
+          ? await DealerInvoice.find({ dealer: dealerId }).select('totalAmount grandTotal paidAmount paymentStatus').lean()
+          : [];
+        const unpaidInvoices = invoices.filter(inv => (inv.paymentStatus || 'Unpaid') !== 'Paid');
+        const totalPending = unpaidInvoices.reduce((sum, inv) => {
+          const tot = Number(inv.totalAmount || inv.grandTotal || 0);
+          const paid = Number(inv.paidAmount || 0);
+          return sum + Math.max(0, tot - paid);
+        }, 0);
+        const creditLimit = Number(dealer?.creditLimit || 0);
+        const regDays = dealer?.creditDaysRegular ?? dealer?.creditDays ?? 0;
+        const cdDays = dealer?.creditDaysCD ?? 0;
+        const advance = Number(dealer?.advanceBalance || 0);
+
+        const lines = [
+          `Here is your live account summary:`,
+          `• Credit Limit: ₹${creditLimit.toLocaleString('en-IN')}`,
+          `• Credit Terms: ${regDays} days (Regular) | ${cdDays} days (CD)`,
+          `• Unpaid Invoices: ${unpaidInvoices.length} (Pending: ₹${totalPending.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})`,
+        ];
+        if (advance > 0) {
+          lines.push(`• Advance Balance: ₹${advance.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
+        }
+        lines.push('\nFor the complete transaction-by-transaction ledger, open Accounts → Statement of Account. Would you like to check a specific invoice or talk to our accounts team?');
+        response = lines.join('\n');
+      } catch (e) {
+        response = 'You can view your live outstanding balance, credit limit, and ledger under Accounts → Statement of Account. Would you like me to connect you with our accounts team?';
+      }
+    } else {
+      response = 'You can view your live outstanding balance, credit limit, and ledger under Accounts → Statement of Account.';
+    }
+  }
+  // Handle payment / overdue / receipt queries
+  else if (currentIssueType === 'payment_query') {
+    if (dealerId && DealerInvoice) {
+      try {
+        const recent = await DealerInvoice.find({ dealer: dealerId })
+          .sort({ invoiceDate: -1 })
+          .limit(5)
+          .lean();
+        const unpaid = recent.filter(inv => (inv.paymentStatus || 'Unpaid') !== 'Paid');
+        if (recent.length > 0) {
+          needsInvoiceSelection = true;
+          recentInvoices = recent.map(inv => ({
+            invoiceId: inv._id.toString(),
+            invoiceNumber: inv.invoiceNumber,
+            invoiceDate: inv.invoiceDate,
+            totalAmount: inv.totalAmount || inv.grandTotal || 0,
+            paymentStatus: inv.paymentStatus || 'Unpaid',
+          }));
+          response = unpaid.length > 0
+            ? `You currently have ${unpaid.length} recent unpaid/partial invoice(s). Select an invoice below to check its payment details, or share your UTR/cheque reference with our accounts team:`
+            : `Your recent invoices are marked Paid! Select an invoice below if you need to check a specific bill, or share your payment reference for verification:`;
+        } else {
+          response = 'No invoices were found on your account yet. For payment confirmations (NEFT/RTGS/UPI/Cheque), please share your transaction reference number and our accounts team will verify it.';
+        }
+      } catch (e) {
+        response = 'For payment queries or UTR/cheque verification, please share your invoice number and payment reference number.';
+      }
+    } else {
+      response = 'For payment queries or UTR/cheque verification, please share your invoice number and payment reference number.';
+    }
+  }
+  // Handle credit note queries
+  else if (currentIssueType === 'credit_note_query') {
+    if (dealerId && CreditNote) {
+      try {
+        const notes = await CreditNote.find({ dealer: dealerId })
+          .sort({ creditNoteDate: -1 })
+          .limit(5)
+          .lean();
+        if (notes.length > 0) {
+          const summary = notes.map(cn =>
+            `• ${cn.creditNoteNumber || 'CN'} — ₹${Number(cn.creditAmount || 0).toFixed(2)} (${cn.status}) [${cn.creditReason || 'Adjustment'}]`
+          ).join('\n');
+          response = `Here are your latest Credit Notes:\n${summary}\n\nYou can also view all credit notes under Accounts → Credit Notes.`;
+        } else {
+          response = 'You do not have any credit notes issued yet. Credit notes are created once a return request or billing adjustment is approved. You can check them anytime under Accounts → Credit Notes.';
+        }
+      } catch (e) {
+        response = 'You can view all issued and pending credit notes under Accounts → Credit Notes.';
+      }
+    } else {
+      response = 'You can view all issued and pending credit notes under Accounts → Credit Notes.';
+    }
+  }
+  // Handle points / loyalty / scheme queries
+  else if (currentIssueType === 'points_query') {
+    let discountInfo = '';
+    if (dealerId && Dealer) {
+      try {
+        const dealer = await Dealer.findById(dealerId).select('categoryDiscounts').lean();
+        const activeDiscounts = (dealer?.categoryDiscounts || []).filter(d => d.isActive !== false);
+        if (activeDiscounts.length > 0) {
+          discountInfo = `\n\nYou currently have ${activeDiscounts.length} active dealer-specific category/brand discount(s) applied automatically on your product catalog and orders.`;
+        }
+      } catch (e) { /* ignore */ }
+    }
+    response = `Dealer schemes and special pricing are applied automatically based on your dealer tier and order quantity.${discountInfo}\n\nIf you have a question about a specific scheme or point reward, tap "Chat with Human Agent" below and our sales team will assist you.`;
+  }
+  // Handle product info / price / stock / discount queries
+  else if (currentIssueType === 'product_info') {
+    const cleanedQuery = userMessage
+      .replace(/product\s*information|product\s*info|check\s*price|check\s*stock|price|mrp|rate|stock|available|discount|catalog/gi, '')
+      .trim();
+    if (cleanedQuery.length >= 2 && Product) {
+      try {
+        const escaped = cleanedQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const regex = new RegExp(escaped, 'i');
+        const matches = await Product.find({
+          $or: [{ itemName: regex }, { productCode: regex }]
+        })
+          .select('itemName productCode mrp unitPrice')
+          .limit(5)
+          .lean();
+        if (matches.length > 0) {
+          const list = matches.map(p =>
+            `• ${p.itemName} (${p.productCode || 'N/A'}) — MRP: ₹${p.mrp ?? p.unitPrice ?? 'N/A'}`
+          ).join('\n');
+          response = `Here are matching products from our catalog:\n${list}\n\nOpen the Products tab to see live warehouse stock and your dealer-specific discounted price.`;
+        } else {
+          response = `I couldn't find a product matching "${cleanedQuery}". You can browse all brands and check live stock & dealer pricing directly in the Products tab, or type another product name/code.`;
+        }
+      } catch (e) {
+        response = 'You can browse all products, live stock availability, and your dealer-specific pricing in the Products tab.';
+      }
+    } else {
+      response = 'You can view live stock, MRP, and your dealer-specific discounted rates in the Products tab.\n\nWant me to look up a quick item? Type a product name or product code (e.g., "Elbow" or "70000541").';
+    }
+  }
   // Handle other complaint
   else if (currentIssueType === 'other_complaint') {
-    if (!hasDescription || extractedInfo.issueDescription.length < 50) {
-      response = 'I understand you have a complaint. Could you please provide detailed information about the issue? The more details you share, the better I can help you.';
+    const descLen = (extractedInfo.issueDescription || '').trim().length;
+    if (!hasDescription || descLen < 15) {
+      response = 'I understand you have a complaint. Please describe the issue in a sentence or two (with any order/invoice number if applicable) so our team can review it right away.';
     } else {
-      // Try to help, but if complex, escalate
-      if (hasDescription && extractedInfo.issueDescription.length > 100) {
-        // Check if it's something we can handle
-        const canHandle = !lowerMessage.includes('legal') && !lowerMessage.includes('lawsuit') && !lowerMessage.includes('court');
-        if (canHandle) {
-          response = 'Thank you for the detailed information. I\'ve noted your complaint. Our support team will review it and get back to you within 24 hours. Is there anything else I can help with?';
-          readyToSubmit = true;
-        } else {
-          needsLiveChat = true;
-          extractedInfo.needsLiveChat = true;
-          response = 'I understand this is a serious matter. Let me connect you with our support team immediately for proper handling of this issue.';
-        }
+      const isUrgentOrLegal = lowerMessage.includes('legal') || lowerMessage.includes('lawsuit') || lowerMessage.includes('court') || lowerMessage.includes('urgent');
+      if (isUrgentOrLegal) {
+        needsLiveChat = true;
+        extractedInfo.needsLiveChat = true;
+        response = 'I understand this requires immediate attention. Let me connect you with our support team right away.';
+      } else {
+        response = 'Thank you for sharing the details. I\'ve noted your complaint and it is ready to submit — our support team will review it and get back to you within 24 hours.';
+        readyToSubmit = true;
       }
     }
   }
@@ -1130,9 +1491,16 @@ async function generateAIResponse(userMessage, conversation, context, recentMess
   } else if (lowerMessage.includes('hello') || lowerMessage.includes('hi') || lowerMessage.includes('hey')) {
     response = 'Hello! How can I assist you today? You can tell me about any issues with your order, invoice, or products.';
   } else if (lowerMessage.includes('status') || lowerMessage.includes('track') || lowerMessage.includes('where')) {
-    response = 'I can help you check the status of your order. Could you please provide your invoice number or order number?';
-  } else if (lowerMessage.includes('help') || lowerMessage.includes('support')) {
-    response = 'I\'m here to help! You can ask me about:\n• Order status and tracking\n• Invoice issues\n• Product returns or exchanges\n• Damaged or wrong products\n\nWhat would you like assistance with?';
+    const recent = await fetchRecentOrdersForPicker(SalesOrder, dealerId, false);
+    if (recent.length > 0) {
+      needsOrderSelection = true;
+      recentOrders = recent;
+      response = 'I can help you check your order status. Please select an order below or share your order number:';
+    } else {
+      response = 'I can help you check the status of your order. Could you please provide your invoice number or order number?';
+    }
+  } else if (lowerMessage.includes('help') || lowerMessage.includes('support') || lowerMessage.includes('other inquiry')) {
+    response = 'I\'m here to help! You can ask me about:\n• Order status & delivery tracking\n• Account balance, credit limit & payments\n• Product prices, codes & catalog info\n• Credit notes & schemes\n• Damaged, wrong, or missing items\n• Returns & billing issues\n\nWhat would you like assistance with?';
   } else {
     // Generic response that encourages more information
     // Check conversation history to see if we're in the middle of a conversation
@@ -1204,6 +1572,13 @@ export const submitIssue = async (req, res) => {
       });
     }
 
+    if (req.user.role === 'dealer') {
+      const dealer = await Dealer.findOne({ code: req.user.username });
+      if (!dealer || conversation.dealer.toString() !== dealer._id.toString()) {
+        return res.status(403).json({ success: false, message: 'Access denied' });
+      }
+    }
+
     // Update conversation with issue data
     conversation.collectedInfo = {
       ...conversation.collectedInfo,
@@ -1252,6 +1627,13 @@ export const submitReturnRequest = async (req, res) => {
       });
     }
 
+    if (req.user.role === 'dealer') {
+      const dealer = await Dealer.findOne({ code: req.user.username });
+      if (!dealer || conversation.dealer.toString() !== dealer._id.toString()) {
+        return res.status(403).json({ success: false, message: 'Access denied' });
+      }
+    }
+
     // Update conversation with return data
     conversation.collectedInfo = {
       ...conversation.collectedInfo,
@@ -1292,6 +1674,13 @@ export const markResolved = async (req, res) => {
       });
     }
 
+    if (req.user.role === 'dealer') {
+      const dealer = await Dealer.findOne({ code: req.user.username });
+      if (!dealer || conversation.dealer.toString() !== dealer._id.toString()) {
+        return res.status(403).json({ success: false, message: 'Access denied' });
+      }
+    }
+
     conversation.status = 'resolved';
     conversation.resolvedBy = req.user._id;
     conversation.resolvedAt = new Date();
@@ -1329,6 +1718,13 @@ export const createCreditNoteFromConversation = async (req, res) => {
         success: false,
         message: 'Conversation not found'
       });
+    }
+
+    if (req.user.role === 'dealer') {
+      const dealer = await Dealer.findOne({ code: req.user.username });
+      if (!dealer || conversation.dealer.toString() !== dealer._id.toString()) {
+        return res.status(403).json({ success: false, message: 'Access denied' });
+      }
     }
     
     // Use Dealer from getModels (already destructured above)

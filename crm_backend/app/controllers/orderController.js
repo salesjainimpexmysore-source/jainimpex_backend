@@ -138,11 +138,13 @@ export const createOrder = async (req, res) => {
 
     const orderNumber = await generateOrderNumber(SalesOrder);
     const typeMap = { Retail: 'Retail Sales Order', Wholesale: 'Wholesale Sales Order', Enterprise: 'Enterprise Sales Order', Reseller: 'Reseller Sales Order' };
-    const orderType = typeMap[dealer.type] || 'Independent Sales Order';
+    const resolvedDealerType = dealer.dealerType || dealer.type;
+    const orderType = typeMap[resolvedDealerType] || 'Independent Sales Order';
 
     const salesOrder = await SalesOrder.create({
       orderNumber, dealer: dealer._id, dealerName: dealer.name, dealerCode: dealer.code,
-      dealerType: dealer.type, region: dealer.regionId, pinCode: dealer.pinCode,
+      dealerType: resolvedDealerType, salesType: 'Regular Sale', region: dealer.regionId,
+      pinCode: dealer.location?.addressComponents?.postalCode || dealer.pinCode || '',
       products: orderProducts, grossAmount, totalGst, totalAmount: grossAmount + totalGst,
       deliveryAddress: deliveryAddress || dealer.address, notes,
       status: 'Pending', type: orderType, orderDate: new Date(), createdBy: req.user._id,

@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { emitStockUpdate } from '../utils/stockEventBus.js';
 
 const stockMovementSchema = new mongoose.Schema({
   productId: {
@@ -147,6 +148,29 @@ stockMovementSchema.index(
     partialFilterExpression: { requestKey: { $type: 'string' } }
   }
 );
+
+stockMovementSchema.post('save', function (doc) {
+  try {
+    const dbName = doc?.constructor?.db?.name || doc?.db?.name;
+    if (dbName && doc?.productId) {
+      emitStockUpdate(dbName, [doc.productId]);
+    }
+  } catch {
+    // Ignore notification errors
+  }
+});
+
+stockMovementSchema.post('insertMany', function (docs) {
+  try {
+    const dbName = this?.db?.name || docs?.[0]?.constructor?.db?.name;
+    const productIds = Array.isArray(docs) ? docs.map((d) => d?.productId).filter(Boolean) : [];
+    if (dbName && productIds.length > 0) {
+      emitStockUpdate(dbName, productIds);
+    }
+  } catch {
+    // Ignore notification errors
+  }
+});
 
 const stockMovement = mongoose.models.StockMovement
   || mongoose.model('StockMovement', stockMovementSchema);

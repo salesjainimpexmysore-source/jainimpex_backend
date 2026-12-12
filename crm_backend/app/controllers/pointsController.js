@@ -23,11 +23,11 @@ export const getPointsSummary = async (req, res) => {
 
     const [totalAgg, monthlyAgg] = await Promise.all([
       DealerInvoice.aggregate([
-        { $match: { dealer: dealer._id, totalPoints: { $gt: 0 } } },
+        { $match: { dealer: dealer._id, isDeleted: { $ne: true }, isDraft: { $ne: true }, totalPoints: { $gt: 0 } } },
         { $group: { _id: null, totalPoints: { $sum: '$totalPoints' } } },
       ]),
       DealerInvoice.aggregate([
-        { $match: { dealer: dealer._id, totalPoints: { $gt: 0 }, invoiceDate: { $gte: startOfMonth } } },
+        { $match: { dealer: dealer._id, isDeleted: { $ne: true }, isDraft: { $ne: true }, totalPoints: { $gt: 0 }, invoiceDate: { $gte: startOfMonth } } },
         { $group: { _id: null, totalPoints: { $sum: '$totalPoints' } } },
       ]),
     ]);
@@ -54,7 +54,7 @@ export const getPointsHistory = async (req, res) => {
     const { page = 1, limit = 20, startDate, endDate } = req.query;
     const skip = (parseInt(page) - 1) * parseInt(limit);
 
-    const query = { dealer: dealer._id, totalPoints: { $gt: 0 } };
+    const query = { dealer: dealer._id, isDeleted: { $ne: true }, isDraft: { $ne: true }, totalPoints: { $gt: 0 } };
     if (startDate || endDate) {
       query.invoiceDate = {};
       if (startDate) query.invoiceDate.$gte = new Date(startDate);

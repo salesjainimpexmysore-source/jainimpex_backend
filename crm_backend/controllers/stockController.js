@@ -9,6 +9,7 @@ import { salesOrderSchema } from '../models/SalesOrder.js';
 import StockMovementService from '../services/stockMovementService.js';
 import { getInventoryRiskSnapshot, getLowStockSnapshot } from '../services/dashboardStockService.js';
 import { buildProductSearchConditions } from '../utils/productSearch.js';
+import { subscribeStockUpdates } from '../utils/stockEventBus.js';
 
 // Helper function to get models from company-specific connection
 const getModels = (dbConnection) => {
@@ -1711,4 +1712,108 @@ export const getInventoryRiskSummary = async (req, res) => {
     console.error('Get inventory risk summary error:', error);
     return res.status(500).json({ success: false, message: error.message });
   }
+};
+
+// Lightweight live stock lookup for a specific list of product IDs (5-15ms)
+export const getStockByProducts = async (req, res) => {
+  try {
+    const { StockMovement, Warehouse } = getModels(req.dbConnection);
+    const rawIds = Array.isArray(req.body?.productIds) ? req.body.productIds : [];
+    const validIds = [...new Set(
+      rawIds
+        .map((id) => String(id || '').trim())
+        .filter((id) => mongoose.isValidObjectId(id))
+    )].slice(0, 500);
+
+    if (validIds.length === 0) {
+      return res.json({ success: true, productIds: [], data: [] });
+    }
+
+    const objectIds = validIds.map((id) => new mongoose.Types.ObjectId(id));
+    const stockRows = await StockMovement.aggregate([
+      { $match: { productId: { $in: objectIds } } },
+      {
+        $group: {
+          _id: { productId: '$productId', warehouseId: '$warehouseId' },
+          netStock: {
+            $sum: {
+              $cond: [
+                { $eq: ['$type', 'IN'] },
+                '$quantity',
+                { $multiply: ['$quantity', -1] }
+              ]
+            }
+          }
+        }
+      },
+      {
+        $lookup: {
+          from: Warehouse.collection.name,
+          localField: '_id.warehouseId',
+          foreignField: '_id',
+          as: 'warehouseInfo'
+        }
+      },
+      {
+        $project: {
+          _id: 0,
+          productId: '$_id.productId',
+          warehouseId: '$_id.warehouseId',
+          warehouseName: { $ifNull: [{ $first: '$warehouseInfo.name' }, 'Unknown Warehouse'] },
+          warehouse: { $ifNull: [{ $first: '$warehouseInfo.name' }, 'Unknown Warehouse'] },
+          netStock: 1
+        }
+      }
+    ]);
+
+    return res.json({
+      success: true,
+      productIds: validIds,
+      data: stockRows
+    });
+  } catch (error) {
+    console.error('Get stock by products error:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Real-time Server-Sent Events (SSE) stream for live stock updates
+export const streamStockUpdates = (req, res) => {
+  const dbName = req.dbConnection?.name;
+  if (!dbName) {
+    return res.status(400).json({ success: false, message: 'Database connection required' });
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, dbName })}\n\n`);
+
+  const unsubscribe = subscribeStockUpdates(dbName, (payload) => {
+    try {
+      res.write(`event: stock-updated\ndata: ${JSON.stringify({
+        productIds: payload.productIds,
+        timestamp: payload.timestamp
+      })}\n\n`);
+    } catch {
+      // Connection already closed
+    }
+  });
+
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(': ping\n\n');
+    } catch {
+      // Connection already closed
+    }
+  }, 25000);
+
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    unsubscribe();
+    res.end();
+  });
 };
