@@ -1,4 +1,5 @@
 import { salesOrderSchema } from '../models/SalesOrder.js';
+import { warehouseSchema } from '../models/Warehouse.js';
 import StockMovementService from './stockMovementService.js';
 
 const getModels = (dbConnection) => {
@@ -7,15 +8,18 @@ const getModels = (dbConnection) => {
   }
   return {
     SalesOrder: dbConnection.models.SalesOrder
-      || dbConnection.model('SalesOrder', salesOrderSchema)
+      || dbConnection.model('SalesOrder', salesOrderSchema),
+    Warehouse: dbConnection.models.Warehouse
+      || dbConnection.model('Warehouse', warehouseSchema)
   };
 };
 
-const lineStockKey = (line) => (
-  line?.product && line?.warehouse
-    ? StockMovementService.stockKey(line.product, line.warehouse)
-    : null
-);
+const lineStockKey = (line, fallbackWarehouseId = null) => {
+  const wh = line?.warehouse || fallbackWarehouseId;
+  return line?.product && wh
+    ? StockMovementService.stockKey(line.product, wh)
+    : null;
+};
 
 // One in-flight refresh per database connection. WeakMap so a closed
 // connection's entry is collectable.
@@ -101,7 +105,11 @@ class StockArrivalService {
   }
 
   static async refreshAllPendingOrdersUncoalesced(dbConnection, { maxRetries = 3 } = {}) {
-    const { SalesOrder } = getModels(dbConnection);
+    const { SalesOrder, Warehouse } = getModels(dbConnection);
+    const activeWarehouses = await Warehouse.find({ isActive: true }).select('_id isDefault').lean();
+    const defaultWh = activeWarehouses.find((w) => w.isDefault)
+      || (activeWarehouses.length === 1 ? activeWarehouses[0] : null);
+    const fallbackWarehouseId = defaultWh?._id || null;
 
     for (let attempt = 0; attempt < maxRetries; attempt++) {
       const orders = await SalesOrder.find({
@@ -116,7 +124,7 @@ class StockArrivalService {
       }
 
       const keys = [...new Set(orders.flatMap((order) => (
-        (order.products || []).map(lineStockKey).filter(Boolean)
+        (order.products || []).map((line) => lineStockKey(line, fallbackWarehouseId)).filter(Boolean)
       )))];
 
       // One aggregation for every product/warehouse pair in the whole queue.
@@ -141,7 +149,7 @@ class StockArrivalService {
       for (const order of orders) {
         const now = new Date();
         const products = (order.products || []).map((line) => {
-          const key = lineStockKey(line);
+          const key = lineStockKey(line, fallbackWarehouseId);
           const requested = Math.max(0, Number(line.quantity || 0));
           const remaining = key ? Number(remainingByKey.get(key) || 0) : 0;
           const allocated = Math.min(remaining, requested);

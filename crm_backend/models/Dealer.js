@@ -325,6 +325,10 @@ const dealerSchema = new mongoose.Schema(
       type: Boolean,
       default: true,
     },
+    appAccess: {
+      type: Boolean,
+      default: false,
+    },
     totalOrders: {
       type: Number,
       default: 0,

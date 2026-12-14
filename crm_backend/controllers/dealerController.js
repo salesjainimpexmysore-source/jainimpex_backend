@@ -245,6 +245,7 @@ export const createDealer = async (req, res) => {
       openingBalance,
       openingBalanceType,
       openingBalanceDate,
+      appAccess,
     } = req.body;
 
     const normalizedCreditLimit = Number(creditLimit);
@@ -381,6 +382,7 @@ export const createDealer = async (req, res) => {
       aadharDocument: [],
       gstDocument: [],
       documents: [],
+      appAccess: appAccess === true || appAccess === 'true',
       createdBy: req.user._id,
     };
 
@@ -571,6 +573,9 @@ export const updateDealer = async (req, res) => {
 
     // Only update provided fields
     if (name !== undefined) updateData.name = name.trim();
+    if (req.body.appAccess !== undefined) {
+      updateData.appAccess = req.body.appAccess === true || req.body.appAccess === 'true';
+    }
     if (contactPerson !== undefined)
       updateData.contactPerson = contactPerson.trim();
     if (phone !== undefined) updateData.phone = phone.trim();

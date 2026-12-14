@@ -1,5 +1,6 @@
 import { employeeSchema } from "../models/Employee.js";
 import { uploadSingle, handleUploadErrors } from "../middleware/upload.js";
+import { processBiometricPunches } from "../utils/biometricAttendance.js";
 import path from "path";
 import fs from "fs";
 
@@ -374,6 +375,16 @@ export const createEmployee = async (req, res) => {
       faceImage: employee.faceImage ? "Uploaded" : "Not uploaded",
     });
 
+    // Immediately replay any existing unmapped biometric punches for this employee
+    const cardCandidates = [employee.biometricCardNo, employee.empId].filter(Boolean);
+    if (cardCandidates.length > 0) {
+      try {
+        await processBiometricPunches(req.dbConnection, { cardNumbers: cardCandidates });
+      } catch (syncErr) {
+        console.warn("Non-blocking biometric replay on createEmployee:", syncErr.message);
+      }
+    }
+
     res.status(201).json({
       success: true,
       message: "Employee registered successfully",
@@ -667,6 +678,16 @@ export const updateEmployee = async (req, res) => {
         employee.grossSalary = salaries.grossSalary;
         employee.netSalary = salaries.netSalary;
         await employee.save();
+      }
+
+      // Immediately replay any existing unmapped biometric punches for this employee
+      const cardCandidates = [employee.biometricCardNo, employee.empId].filter(Boolean);
+      if (cardCandidates.length > 0) {
+        try {
+          await processBiometricPunches(req.dbConnection, { cardNumbers: cardCandidates });
+        } catch (syncErr) {
+          console.warn("Non-blocking biometric replay on updateEmployee:", syncErr.message);
+        }
       }
     }
 

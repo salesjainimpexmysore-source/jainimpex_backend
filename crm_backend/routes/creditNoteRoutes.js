@@ -8,7 +8,11 @@ import {
   deleteCreditNote,
   getCreditNotesByDealer,
   getCreditNotesByInvoice,
-  getCreditNoteStats
+  getCreditNoteStats,
+  getReturnPriceReference,
+  getDamagedReturns,
+  updateDamagedReturnStatus,
+  getDealerAllowedProducts
 } from "../controllers/creditNoteController.js";
 import { protect } from "../middleware/authMiddleware.js";
 import { attachCompanyDB } from "../middleware/companyMiddleware.js";
@@ -26,6 +30,10 @@ router.use(requireAnyPermission(["credit.note"]));
 router.post("/", logActivity("Credit Note", "Created new credit note", "CREATE"), createCreditNote);
 router.get("/", logActivity("Credit Note", "Viewed credit notes list", "READ"), getAllCreditNotes);
 router.get("/stats", logActivity("Credit Note", "Viewed credit note statistics", "READ"), getCreditNoteStats);
+router.get("/price-reference", getReturnPriceReference);
+router.get("/dealer-products/:dealerId", getDealerAllowedProducts);
+router.get("/damaged-returns", getDamagedReturns);
+router.patch("/damaged-returns/:id", logActivity("Credit Note", "Updated damaged return resolution", "UPDATE"), updateDamagedReturnStatus);
 router.get("/:id", logActivity("Credit Note", "Viewed credit note details", "READ"), getCreditNoteById);
 router.put("/:id", logActivity("Credit Note", "Updated credit note", "UPDATE"), updateCreditNote);
 router.patch("/:id/status", logActivity("Credit Note", "Updated credit note status", "UPDATE"), updateCreditNoteStatus);

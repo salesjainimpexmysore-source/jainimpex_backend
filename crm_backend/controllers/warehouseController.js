@@ -146,7 +146,8 @@ export const createWarehouse = async (req, res) => {
       city,
       state,
       pincode,
-      country
+      country,
+      isDefault
     } = req.body;
 
     console.log("Received warehouse data:", req.body);
@@ -193,8 +194,13 @@ export const createWarehouse = async (req, res) => {
         unit: "sq.ft"
       },
       facilities: [],
+      isDefault: Boolean(isDefault),
       createdBy: req.user._id
     };
+
+    if (warehouseData.isDefault) {
+      await Warehouse.updateMany({}, { $set: { isDefault: false } });
+    }
 
     const warehouse = new Warehouse(warehouseData);
     const savedWarehouse = await warehouse.save();
@@ -253,7 +259,8 @@ export const updateWarehouse = async (req, res) => {
       city,
       state,
       pincode,
-      country
+      country,
+      isDefault
     } = req.body;
 
     console.log("Update warehouse data:", req.body);
@@ -289,6 +296,13 @@ export const updateWarehouse = async (req, res) => {
     // Update fields
     if (name) warehouse.name = name;
     if (status) warehouse.status = status;
+    if (isDefault !== undefined) {
+      const nextDefault = Boolean(isDefault);
+      if (nextDefault) {
+        await Warehouse.updateMany({ _id: { $ne: warehouse._id } }, { $set: { isDefault: false } });
+      }
+      warehouse.isDefault = nextDefault;
+    }
 
     // Update contact fields
     if (managerName) warehouse.contact.managerName = managerName;

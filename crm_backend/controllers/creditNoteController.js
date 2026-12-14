@@ -5,6 +5,10 @@ import { dealerSchema } from "../models/Dealer.js";
 import { dealerLedgerSchema } from "../models/DealerLedger.js";
 import { stockMovementSchema } from "../models/Stock.js";
 import { warehouseSchema } from "../models/Warehouse.js";
+import { productSchema } from "../models/Product.js";
+import { damagedReturnSchema } from "../models/DamagedReturn.js";
+import { categorySchema } from "../models/Category.js";
+import { subcategorySchema } from "../models/Subcategory.js";
 import StockMovementService from "../services/stockMovementService.js";
 import StockArrivalService from "../services/stockArrivalService.js";
 import { acquireDealerCreditLock } from "../services/dealerCreditService.js";
@@ -18,15 +22,104 @@ const getModels = (dbConnection) => {
     Dealer: dbConnection.models.Dealer || dbConnection.model('Dealer', dealerSchema),
     DealerLedger: dbConnection.models.DealerLedger || dbConnection.model('DealerLedger', dealerLedgerSchema),
     StockMovement: dbConnection.models.StockMovement || dbConnection.model('StockMovement', stockMovementSchema),
-    Warehouse: dbConnection.models.Warehouse || dbConnection.model('Warehouse', warehouseSchema)
+    Warehouse: dbConnection.models.Warehouse || dbConnection.model('Warehouse', warehouseSchema),
+    Product: dbConnection.models.Product || dbConnection.model('Product', productSchema),
+    DamagedReturn: dbConnection.models.DamagedReturn || dbConnection.model('DamagedReturn', damagedReturnSchema),
+    Category: dbConnection.models.Category || dbConnection.model('Category', categorySchema),
+    Subcategory: dbConnection.models.Subcategory || dbConnection.model('Subcategory', subcategorySchema)
   };
 };
 
 const round2 = (n) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
 
-const normalizeReturnItems = async ({ CreditNote, originalInvoice, rawItems, excludeCreditNoteId = null }) => {
+const normalizeCondition = (val) => (val === 'Damaged' ? 'Damaged' : 'Good');
+
+const normalizeReturnItems = async ({
+  CreditNote,
+  Product,
+  returnMode = 'invoice',
+  originalInvoice = null,
+  rawItems,
+  excludeCreditNoteId = null
+}) => {
   if (!Array.isArray(rawItems) || rawItems.length === 0) {
     return { items: [], computedTotal: 0, totalGst: 0 };
+  }
+
+  if (returnMode === 'manual') {
+    const productIds = rawItems
+      .map((r) => (r.product?._id || r.product || r.productId)?.toString())
+      .filter(Boolean);
+    const productDocs = await Product.find({ _id: { $in: productIds } })
+      .select('itemName productCode mrp unitPrice gst')
+      .lean();
+    const productMap = new Map(productDocs.map((p) => [p._id.toString(), p]));
+
+    const normalized = [];
+    let computedTotal = 0;
+    let totalGst = 0;
+
+    for (const raw of rawItems) {
+      const pid = (raw.product?._id || raw.product || raw.productId)?.toString();
+      const qty = Number(raw.quantity || 0);
+      const prodDoc = pid ? productMap.get(pid) : null;
+      if (!pid || !prodDoc || !Number.isFinite(qty) || qty <= 0) {
+        const err = new Error("Each returned item must specify a valid product and positive quantity");
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const mrp = raw.mrp !== undefined && raw.mrp !== null && raw.mrp !== ''
+        ? Number(raw.mrp)
+        : (prodDoc.mrp ?? prodDoc.unitPrice ?? null);
+      const discountPercentage = Math.max(0, Math.min(100, Number(raw.discountPercentage || 0)));
+
+      let unitPrice = raw.unitPrice !== undefined && raw.unitPrice !== null && raw.unitPrice !== ''
+        ? Number(raw.unitPrice)
+        : null;
+      if (unitPrice === null && mrp !== null) {
+        unitPrice = round2(Number(mrp) * (1 - discountPercentage / 100));
+      }
+      if (unitPrice === null || !Number.isFinite(unitPrice) || unitPrice < 0) {
+        const err = new Error(`Valid return price is required for ${prodDoc.itemName}`);
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const gstRate = raw.gst !== undefined && raw.gst !== null && raw.gst !== ''
+        ? Number(raw.gst)
+        : Number(prodDoc.gst || 0);
+
+      const grossLine = round2(qty * unitPrice);
+      const deductionPercentage = Math.max(0, Math.min(100, Number(raw.deductionPercentage || 0)));
+      const deductionAmount = raw.deductionAmount !== undefined && raw.deductionAmount !== null && Number(raw.deductionAmount) > 0
+        ? round2(Number(raw.deductionAmount))
+        : (deductionPercentage > 0 ? round2((grossLine * deductionPercentage) / 100) : 0);
+      const lineTotal = Math.max(0, round2(grossLine - deductionAmount));
+      const lineGst = gstRate > 0 ? round2(lineTotal - (lineTotal / (1 + gstRate / 100))) : 0;
+
+      computedTotal = round2(computedTotal + lineTotal);
+      totalGst = round2(totalGst + lineGst);
+
+      normalized.push({
+        product: new mongoose.Types.ObjectId(pid),
+        productName: prodDoc.itemName || raw.productName || '',
+        productCode: prodDoc.productCode || raw.productCode || '',
+        quantity: qty,
+        unitPrice: round2(unitPrice),
+        gst: gstRate,
+        gstAmount: lineGst,
+        totalPrice: lineTotal,
+        condition: normalizeCondition(raw.condition),
+        mrp,
+        discountPercentage,
+        deductionPercentage,
+        deductionAmount,
+        reason: raw.reason || ''
+      });
+    }
+
+    return { items: normalized, computedTotal, totalGst };
   }
 
   const invoicedQtyByProduct = new Map();
@@ -104,8 +197,13 @@ const normalizeReturnItems = async ({ CreditNote, originalInvoice, rawItems, exc
       ? Number(raw.gst)
       : Number(invLine.gst || 0);
 
+    const grossLine = round2(qty * unitPrice);
+    const deductionPercentage = Math.max(0, Math.min(100, Number(raw.deductionPercentage || 0)));
+    const deductionAmount = raw.deductionAmount !== undefined && raw.deductionAmount !== null && Number(raw.deductionAmount) > 0
+      ? round2(Number(raw.deductionAmount))
+      : (deductionPercentage > 0 ? round2((grossLine * deductionPercentage) / 100) : 0);
+    const lineTotal = Math.max(0, round2(grossLine - deductionAmount));
     // unitPrice in invoice/returns is GST-inclusive MRP/rate: extract embedded GST rather than adding on top
-    const lineTotal = round2(qty * unitPrice);
     const lineGst = gstRate > 0 ? round2(lineTotal - (lineTotal / (1 + gstRate / 100))) : 0;
 
     computedTotal = round2(computedTotal + lineTotal);
@@ -120,6 +218,11 @@ const normalizeReturnItems = async ({ CreditNote, originalInvoice, rawItems, exc
       gst: gstRate,
       gstAmount: lineGst,
       totalPrice: lineTotal,
+      condition: normalizeCondition(raw.condition),
+      mrp: invLine.unitPrice || null,
+      discountPercentage: Number(invLine.effectiveDiscountPercentage ?? invLine.discountPercentage ?? 0),
+      deductionPercentage,
+      deductionAmount,
       reason: raw.reason || ''
     });
   }
@@ -164,9 +267,14 @@ const applyCreditNoteApprovalEffects = async ({ dbConnection, session, creditNot
 
   await createCreditNoteEntry(creditNote, dbConnection, userId, { session, throwOnError: false });
 
+  const { DamagedReturn } = getModels(dbConnection);
+  const items = Array.isArray(creditNote.items) ? creditNote.items : [];
+  const goodItems = items.filter((item) => item.condition !== 'Damaged');
+  const damagedItems = items.filter((item) => item.condition === 'Damaged');
+
   const affectedStockKeys = [];
-  if (Array.isArray(creditNote.items) && creditNote.items.length > 0 && creditNote.warehouse) {
-    const movements = creditNote.items.map((item, idx) => ({
+  if (goodItems.length > 0 && creditNote.warehouse) {
+    const movements = goodItems.map((item, idx) => ({
       productId: item.product,
       warehouseId: creditNote.warehouse,
       type: 'IN',
@@ -176,7 +284,7 @@ const applyCreditNoteApprovalEffects = async ({ dbConnection, session, creditNot
       movementRole: 'RETURN',
       operationKey: `credit-note:${creditNote._id}:return:${item._id || idx}`,
       date: creditNote.creditNoteDate || new Date(),
-      remarks: `Sales Return - Credit Note ${creditNote.creditNoteNumber} (${item.productName || item.productCode || 'Item'})`,
+      remarks: `Sales Return (Good) - Credit Note ${creditNote.creditNoteNumber} (${item.productName || item.productCode || 'Item'})`,
       createdBy: userId
     }));
     await StockMovementService.appendMovements(movements, {
@@ -184,8 +292,40 @@ const applyCreditNoteApprovalEffects = async ({ dbConnection, session, creditNot
       session,
       allowNegative: false
     });
-    for (const item of creditNote.items) {
+    for (const item of goodItems) {
       affectedStockKeys.push({ productId: item.product, warehouseId: creditNote.warehouse });
+    }
+  }
+
+  // Damaged returned items do NOT enter sellable stock; track in DamagedReturn quarantine
+  for (const item of damagedItems) {
+    const existingDamaged = await DamagedReturn.findOne({
+      creditNote: creditNote._id,
+      product: item.product,
+      status: { $ne: 'Cancelled' }
+    }).session(session);
+    if (!existingDamaged) {
+      await DamagedReturn.create([{
+        creditNote: creditNote._id,
+        creditNoteNumber: creditNote.creditNoteNumber,
+        returnMode: creditNote.returnMode || 'invoice',
+        originalInvoiceNumber: creditNote.originalInvoiceNumber || null,
+        dealer: creditNote.dealer,
+        dealerName: creditNote.dealerName,
+        dealerCode: creditNote.dealerCode,
+        warehouse: creditNote.warehouse || undefined,
+        warehouseName: creditNote.warehouseName || undefined,
+        product: item.product,
+        productName: item.productName,
+        productCode: item.productCode,
+        quantity: Number(item.quantity || 0),
+        unitPrice: Number(item.unitPrice || 0),
+        totalValue: Number(item.totalPrice || 0),
+        reason: item.reason || creditNote.creditReason || 'Damaged Return',
+        returnDate: creditNote.creditNoteDate || new Date(),
+        status: 'Pending Action',
+        createdBy: userId
+      }], { session });
     }
   }
 
@@ -230,8 +370,11 @@ const reverseCreditNoteEffects = async ({ dbConnection, session, creditNote, use
     reversalDate: new Date()
   });
 
-  if (Array.isArray(creditNote.items) && creditNote.items.length > 0 && creditNote.warehouse) {
-    const reversalMovements = creditNote.items.map((item, idx) => ({
+  const { DamagedReturn } = getModels(dbConnection);
+  const goodItems = (creditNote.items || []).filter((item) => item.condition !== 'Damaged');
+
+  if (goodItems.length > 0 && creditNote.warehouse) {
+    const reversalMovements = goodItems.map((item, idx) => ({
       productId: item.product,
       warehouseId: creditNote.warehouse,
       type: 'OUT',
@@ -250,6 +393,12 @@ const reverseCreditNoteEffects = async ({ dbConnection, session, creditNote, use
       allowNegative: false
     });
   }
+
+  await DamagedReturn.updateMany(
+    { creditNote: creditNote._id, status: { $ne: 'Cancelled' } },
+    { $set: { status: 'Cancelled', resolutionNotes: reason || 'Credit Note Cancelled' } },
+    { session }
+  );
 };
 
 // Create Credit Note
@@ -259,9 +408,11 @@ export const createCreditNote = async (req, res) => {
   let affectedStockKeys = [];
 
   try {
-    const { CreditNote, DealerInvoice, Warehouse } = getModels(req.dbConnection);
+    const { CreditNote, DealerInvoice, Dealer, Product, Warehouse } = getModels(req.dbConnection);
     const {
+      returnMode: rawReturnMode,
       originalInvoiceId,
+      dealerId,
       creditAmount: rawCreditAmount,
       creditReason,
       status: requestedStatus = "Pending",
@@ -277,23 +428,51 @@ export const createCreditNote = async (req, res) => {
       warehouse
     } = req.body;
 
+    const returnMode = rawReturnMode === "manual" || !originalInvoiceId ? "manual" : "invoice";
     const resolvedWarehouseId = warehouseId || warehouse || null;
-    const originalInvoice = await DealerInvoice.findById(originalInvoiceId)
-      .populate('dealer', 'name code')
-      .populate('items.product', 'itemName productCode');
 
-    if (!originalInvoice) {
-      return res.status(404).json({
-        success: false,
-        message: "Original invoice not found"
-      });
-    }
+    let originalInvoice = null;
+    let dealerDoc = null;
 
-    if (originalInvoice.isDraft || ['Draft', 'Cancelled', 'Rejected'].includes(originalInvoice.status)) {
-      return res.status(400).json({
-        success: false,
-        message: `Cannot create Credit Note against a ${originalInvoice.isDraft ? 'Draft' : originalInvoice.status} invoice`
-      });
+    if (returnMode === "invoice") {
+      originalInvoice = await DealerInvoice.findById(originalInvoiceId)
+        .populate('dealer', 'name code')
+        .populate('items.product', 'itemName productCode');
+
+      if (!originalInvoice) {
+        return res.status(404).json({
+          success: false,
+          message: "Original invoice not found"
+        });
+      }
+
+      if (originalInvoice.isDraft || ['Draft', 'Cancelled', 'Rejected'].includes(originalInvoice.status)) {
+        return res.status(400).json({
+          success: false,
+          message: `Cannot create Credit Note against a ${originalInvoice.isDraft ? 'Draft' : originalInvoice.status} invoice`
+        });
+      }
+      dealerDoc = originalInvoice.dealer;
+    } else {
+      if (!dealerId) {
+        return res.status(400).json({
+          success: false,
+          message: "Dealer is required for manual sales return"
+        });
+      }
+      dealerDoc = await Dealer.findById(dealerId).select('name code').lean();
+      if (!dealerDoc) {
+        return res.status(404).json({
+          success: false,
+          message: "Dealer not found"
+        });
+      }
+      if (!Array.isArray(rawItems) || rawItems.length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: "At least one returned product is required for manual sales return"
+        });
+      }
     }
 
     await assertPeriodOpen(req.dbConnection, req.body.creditNoteDate || Date.now(), 'credit note');
@@ -327,11 +506,12 @@ export const createCreditNote = async (req, res) => {
     }
 
     let warehouseDoc = null;
-    if (Array.isArray(rawItems) && rawItems.length > 0) {
+    const hasGoodItems = Array.isArray(rawItems) && rawItems.some((it) => it?.condition !== 'Damaged');
+    if (hasGoodItems) {
       if (!resolvedWarehouseId) {
         return res.status(400).json({
           success: false,
-          message: "Warehouse is required when returning inventory items on a Credit Note"
+          message: "Warehouse is required when returning Good (resalable) items on a Credit Note"
         });
       }
       warehouseDoc = await Warehouse.findById(resolvedWarehouseId).select('name').lean();
@@ -347,6 +527,8 @@ export const createCreditNote = async (req, res) => {
 
     const { items: normalizedItems, computedTotal, totalGst } = await normalizeReturnItems({
       CreditNote,
+      Product,
+      returnMode,
       originalInvoice,
       rawItems
     });
@@ -362,19 +544,22 @@ export const createCreditNote = async (req, res) => {
       });
     }
 
-    const existingCredits = await CreditNote.find({
-      originalInvoice: originalInvoiceId,
-      status: { $in: ["Pending", "Approved", "Partial"] }
-    }).select("creditAmount").lean();
+    let remainingAmount = 0;
+    if (returnMode === "invoice" && originalInvoice) {
+      const existingCredits = await CreditNote.find({
+        originalInvoice: originalInvoiceId,
+        status: { $in: ["Pending", "Approved", "Partial"] }
+      }).select("creditAmount").lean();
 
-    const totalCreditedAmount = existingCredits.reduce((sum, credit) => sum + Number(credit.creditAmount || 0), 0);
-    const remainingAmount = round2(Number(originalInvoice.totalAmount || 0) - totalCreditedAmount);
+      const totalCreditedAmount = existingCredits.reduce((sum, credit) => sum + Number(credit.creditAmount || 0), 0);
+      remainingAmount = round2(Number(originalInvoice.totalAmount || 0) - totalCreditedAmount);
 
-    if (creditAmount > remainingAmount + 0.01) {
-      return res.status(400).json({
-        success: false,
-        message: `Credit amount cannot exceed remaining amount of ₹${remainingAmount.toLocaleString()}`
-      });
+      if (creditAmount > remainingAmount + 0.01) {
+        return res.status(400).json({
+          success: false,
+          message: `Credit amount cannot exceed remaining amount of ₹${remainingAmount.toLocaleString()}`
+        });
+      }
     }
 
     // Only super_admin may approve immediately upon creation; all others create Pending
@@ -383,8 +568,9 @@ export const createCreditNote = async (req, res) => {
       ? "Approved"
       : "Pending";
 
-    const leaseKeys = (effectiveStatus === "Approved" && normalizedItems.length > 0 && warehouseDoc)
-      ? normalizedItems.map((line) => StockMovementService.stockKey(line.product, warehouseDoc._id))
+    const goodNormalized = normalizedItems.filter((line) => line.condition !== 'Damaged');
+    const leaseKeys = (effectiveStatus === "Approved" && goodNormalized.length > 0 && warehouseDoc)
+      ? goodNormalized.map((line) => StockMovementService.stockKey(line.product, warehouseDoc._id))
       : [];
 
     if (leaseKeys.length > 0) {
@@ -396,11 +582,12 @@ export const createCreditNote = async (req, res) => {
 
     await session.withTransaction(async () => {
       const creditNoteData = {
-        originalInvoice: originalInvoiceId,
-        originalInvoiceNumber: originalInvoice.invoiceNumber,
-        dealer: originalInvoice.dealer._id,
-        dealerName: originalInvoice.dealer.name,
-        dealerCode: originalInvoice.dealer.code,
+        returnMode,
+        originalInvoice: originalInvoice ? originalInvoice._id : null,
+        originalInvoiceNumber: originalInvoice ? originalInvoice.invoiceNumber : null,
+        dealer: dealerDoc._id,
+        dealerName: dealerDoc.name,
+        dealerCode: dealerDoc.code,
         creditNoteDate: req.body.creditNoteDate ? new Date(req.body.creditNoteDate) : new Date(),
         creditAmount,
         totalGst,
@@ -409,8 +596,8 @@ export const createCreditNote = async (req, res) => {
         warehouse: warehouseDoc?._id || undefined,
         warehouseName: warehouseDoc?.name || undefined,
         items: normalizedItems,
-        originalInvoiceAmount: originalInvoice.totalAmount,
-        remainingAmount: Math.max(0, round2(remainingAmount - creditAmount)),
+        originalInvoiceAmount: originalInvoice ? originalInvoice.totalAmount : 0,
+        remainingAmount: originalInvoice ? Math.max(0, round2(remainingAmount - creditAmount)) : 0,
         remarks: remarks || '',
         internalNotes: internalNotes || '',
         paymentMethod,
@@ -692,21 +879,30 @@ export const updateCreditNote = async (req, res) => {
     let nextAmount = existing.creditAmount;
 
     if (oldStatus === "Pending") {
-      const originalInvoice = await DealerInvoice.findById(existing.originalInvoice)
-        .populate('items.product', 'itemName productCode');
-      if (!originalInvoice) {
-        return res.status(404).json({ success: false, message: "Original invoice not found" });
+      const { Product } = getModels(req.dbConnection);
+      const isManual = existing.returnMode === "manual" || !existing.originalInvoice;
+      let originalInvoice = null;
+
+      if (!isManual) {
+        originalInvoice = await DealerInvoice.findById(existing.originalInvoice)
+          .populate('items.product', 'itemName productCode');
+        if (!originalInvoice) {
+          return res.status(404).json({ success: false, message: "Original invoice not found" });
+        }
       }
 
       if (rawItems !== undefined) {
-        if (Array.isArray(rawItems) && rawItems.length > 0 && !warehouseDoc) {
+        const hasGood = Array.isArray(rawItems) && rawItems.some((it) => it?.condition !== 'Damaged');
+        if (hasGood && !warehouseDoc) {
           return res.status(400).json({
             success: false,
-            message: "Warehouse is required when returning inventory items on a Credit Note"
+            message: "Warehouse is required when returning Good (resalable) items on a Credit Note"
           });
         }
         const normalized = await normalizeReturnItems({
           CreditNote,
+          Product,
+          returnMode: isManual ? 'manual' : 'invoice',
           originalInvoice,
           rawItems,
           excludeCreditNoteId: existing._id
@@ -726,29 +922,32 @@ export const updateCreditNote = async (req, res) => {
         return res.status(400).json({ success: false, message: "Credit amount must be greater than 0" });
       }
 
-      const otherCredits = await CreditNote.find({
-        originalInvoice: existing.originalInvoice,
-        _id: { $ne: existing._id },
-        status: { $in: ["Pending", "Approved", "Partial"] }
-      }).select("creditAmount").lean();
-      const alreadyCredited = otherCredits.reduce((s, c) => s + Number(c.creditAmount || 0), 0);
-      const maxRemaining = round2(Number(originalInvoice.totalAmount || 0) - alreadyCredited);
-      if (nextAmount > maxRemaining + 0.01) {
-        return res.status(400).json({
-          success: false,
-          message: `Credit amount cannot exceed remaining amount of ₹${maxRemaining.toLocaleString()}`
-        });
+      if (!isManual && originalInvoice) {
+        const otherCredits = await CreditNote.find({
+          originalInvoice: existing.originalInvoice,
+          _id: { $ne: existing._id },
+          status: { $in: ["Pending", "Approved", "Partial"] }
+        }).select("creditAmount").lean();
+        const alreadyCredited = otherCredits.reduce((s, c) => s + Number(c.creditAmount || 0), 0);
+        const maxRemaining = round2(Number(originalInvoice.totalAmount || 0) - alreadyCredited);
+        if (nextAmount > maxRemaining + 0.01) {
+          return res.status(400).json({
+            success: false,
+            message: `Credit amount cannot exceed remaining amount of ₹${maxRemaining.toLocaleString()}`
+          });
+        }
       }
     }
 
+    const goodNextItems = (nextItems || []).filter((line) => line.condition !== 'Damaged');
     const needsStockLease = (
       (oldStatus !== "Approved" && nextStatus === "Approved") ||
       (oldStatus === "Approved" && nextStatus === "Cancelled")
-    ) && Array.isArray(nextItems) && nextItems.length > 0 && (warehouseDoc?._id || existing.warehouse);
+    ) && goodNextItems.length > 0 && (warehouseDoc?._id || existing.warehouse);
 
     if (needsStockLease) {
       const whId = warehouseDoc?._id || existing.warehouse;
-      const leaseKeys = nextItems.map((line) => StockMovementService.stockKey(line.product, whId));
+      const leaseKeys = goodNextItems.map((line) => StockMovementService.stockKey(line.product, whId));
       stockLease = await StockMovementService.acquireStockLeases(req.dbConnection, leaseKeys);
     }
 
@@ -1058,6 +1257,260 @@ export const getCreditNoteStats = async (req, res) => {
     res.status(500).json({
       success: false,
       message: "Error fetching credit note statistics",
+      error: error.message
+    });
+  }
+};
+
+// Get price reference for manual sales return (Current MRP + Last sold price to this dealer / any dealer)
+export const getReturnPriceReference = async (req, res) => {
+  try {
+    const { Product, DealerInvoice, Dealer } = getModels(req.dbConnection);
+    const { dealerId, productId } = req.query;
+
+    if (!productId) {
+      return res.status(400).json({ success: false, message: "productId is required" });
+    }
+
+    const product = await Product.findById(productId)
+      .select("itemName productCode mrp unitPrice gst category subcategory brand")
+      .lean();
+    if (!product) {
+      return res.status(404).json({ success: false, message: "Product not found" });
+    }
+
+    const prodObjId = new mongoose.Types.ObjectId(productId);
+    const baseInvoiceFilter = {
+      isDraft: { $ne: true },
+      status: { $nin: ["Draft", "Cancelled", "Rejected"] },
+      "items.product": prodObjId
+    };
+
+    const extractLineSummary = (inv) => {
+      if (!inv) return null;
+      const line = (inv.items || []).find(
+        (it) => (it.product?._id || it.product)?.toString() === productId.toString()
+      );
+      if (!line) return null;
+      const qty = Number(line.quantity || 1);
+      const lineTotal = Number(line.totalAmount ?? line.totalPrice ?? 0);
+      const netUnitPrice = qty > 0 && lineTotal > 0 ? round2(lineTotal / qty) : round2(Number(line.unitPrice || 0));
+      const baseRate = Number(line.unitPrice || product.mrp || netUnitPrice);
+      const derivedDisc = baseRate > 0 && netUnitPrice < baseRate
+        ? round2(((baseRate - netUnitPrice) / baseRate) * 100)
+        : 0;
+      const effectiveDisc = Number(line.effectiveDiscountPercentage ?? line.discountPercentage ?? derivedDisc);
+      return {
+        invoiceId: inv._id,
+        invoiceNumber: inv.invoiceNumber,
+        invoiceDate: inv.invoiceDate,
+        dealerName: inv.dealerName || inv.dealer?.name || "",
+        quantity: qty,
+        mrp: baseRate,
+        effectiveDiscountPercentage: effectiveDisc,
+        netUnitPrice,
+        gst: Number(line.gst ?? product.gst ?? 0)
+      };
+    };
+
+    let lastSoldToDealer = null;
+    if (dealerId) {
+      const dealerInv = await DealerInvoice.findOne({
+        ...baseInvoiceFilter,
+        dealer: new mongoose.Types.ObjectId(dealerId)
+      })
+        .sort({ invoiceDate: -1, createdAt: -1 })
+        .select("invoiceNumber invoiceDate dealerName items")
+        .lean();
+      lastSoldToDealer = extractLineSummary(dealerInv);
+    }
+
+    const anyInv = await DealerInvoice.findOne(baseInvoiceFilter)
+      .sort({ invoiceDate: -1, createdAt: -1 })
+      .select("invoiceNumber invoiceDate dealerName items")
+      .lean();
+    const lastSoldAnyDealer = extractLineSummary(anyInv);
+
+    // Check if dealer has a matching category/brand/subcategory discount in Dealer master
+    let dealerDiscountPercentage = 0;
+    if (dealerId) {
+      const dealerDoc = await Dealer.findById(dealerId).select("categoryDiscounts").lean();
+      const activeDiscounts = (dealerDoc?.categoryDiscounts || []).filter((d) => d.isActive !== false);
+      const prodTargets = [product.subcategory, product.category, product.brand]
+        .filter(Boolean)
+        .map((id) => id.toString());
+      for (const tId of prodTargets) {
+        const match = activeDiscounts.find((d) => d.targetId?.toString() === tId);
+        if (match) {
+          dealerDiscountPercentage = Number(match.discountPercentage || 0);
+          break;
+        }
+      }
+    }
+
+    res.json({
+      success: true,
+      reference: {
+        product: {
+          _id: product._id,
+          itemName: product.itemName,
+          productCode: product.productCode,
+          mrp: product.mrp ?? product.unitPrice ?? 0,
+          unitPrice: product.unitPrice ?? product.mrp ?? 0,
+          gst: Number(product.gst || 0)
+        },
+        lastSoldToDealer,
+        lastSoldAnyDealer,
+        dealerDiscountPercentage
+      }
+    });
+  } catch (error) {
+    console.error("Error fetching return price reference:", error);
+    res.status(500).json({
+      success: false,
+      message: "Error fetching return price reference",
+      error: error.message
+    });
+  }
+};
+
+// List dealer damaged returns (quarantine)
+export const getDamagedReturns = async (req, res) => {
+  try {
+    const { DamagedReturn } = getModels(req.dbConnection);
+    const { status, search = "" } = req.query;
+
+    const filter = { status: { $ne: "Cancelled" } };
+    if (status && status !== "all") {
+      filter.status = status;
+    }
+    if (search && search.trim()) {
+      const escaped = search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const regex = new RegExp(escaped, "i");
+      filter.$or = [
+        { creditNoteNumber: regex },
+        { dealerName: regex },
+        { productName: regex },
+        { productCode: regex }
+      ];
+    }
+
+    const records = await DamagedReturn.find(filter)
+      .populate("warehouse", "name")
+      .populate("resolvedBy", "name email")
+      .sort({ returnDate: -1, createdAt: -1 })
+      .limit(200)
+      .lean();
+
+    res.json({ success: true, damagedReturns: records });
+  } catch (error) {
+    console.error("Error fetching damaged returns:", error);
+    res.status(500).json({
+      success: false,
+      message: "Error fetching damaged returns",
+      error: error.message
+    });
+  }
+};
+
+// Get products allowed for a specific dealer (matches Dealer Master allowedBrands/Categories/Subcategories)
+export const getDealerAllowedProducts = async (req, res) => {
+  try {
+    const { Dealer, Product, Category, Subcategory } = getModels(req.dbConnection);
+    const { dealerId } = req.params;
+
+    const dealer = await Dealer.findById(dealerId)
+      .select("allowedBrands allowedCategories allowedSubcategories")
+      .lean();
+    if (!dealer) {
+      return res.status(404).json({ success: false, message: "Dealer not found" });
+    }
+
+    const brandIds = (dealer.allowedBrands || []).map((b) => (typeof b === "object" ? b._id : b)).filter(Boolean);
+    const categoryIds = (dealer.allowedCategories || []).map((c) => (typeof c === "object" ? c._id : c)).filter(Boolean);
+    const subcategoryIds = (dealer.allowedSubcategories || []).map((s) => (typeof s === "object" ? s._id : s)).filter(Boolean);
+
+    let filter = { status: "active" };
+    if (brandIds.length > 0) {
+      if (categoryIds.length === 0 && subcategoryIds.length === 0) {
+        filter = { status: "active", brand: { $in: brandIds } };
+      } else {
+        const orConditions = [];
+        for (const brandId of brandIds) {
+          const brandCats = categoryIds.length > 0
+            ? (await Category.find({ _id: { $in: categoryIds }, brand: brandId }).select("_id").lean()).map((c) => c._id)
+            : [];
+          let brandSubs = [];
+          if (subcategoryIds.length > 0) {
+            const allBrandCats = await Category.find({ brand: brandId }).select("_id").lean();
+            brandSubs = (await Subcategory.find({
+              _id: { $in: subcategoryIds },
+              category: { $in: allBrandCats.map((c) => c._id) }
+            }).select("_id").lean()).map((s) => s._id);
+          }
+
+          if (brandSubs.length > 0) {
+            orConditions.push({ status: "active", brand: brandId, subcategory: { $in: brandSubs } });
+          } else if (brandCats.length > 0) {
+            orConditions.push({ status: "active", brand: brandId, category: { $in: brandCats } });
+          } else {
+            orConditions.push({ status: "active", brand: brandId });
+          }
+        }
+        filter = orConditions.length === 1 ? orConditions[0] : { $or: orConditions };
+      }
+    }
+
+    const products = await Product.find(filter)
+      .select("itemName productCode mrp unitPrice gst")
+      .sort({ itemName: 1 })
+      .lean();
+
+    res.json({ success: true, products, count: products.length });
+  } catch (error) {
+    console.error("Error fetching dealer allowed products:", error);
+    res.status(500).json({
+      success: false,
+      message: "Error fetching dealer allowed products",
+      error: error.message
+    });
+  }
+};
+
+// Update damaged return quarantine resolution (Supplier Claim or Scrap)
+export const updateDamagedReturnStatus = async (req, res) => {
+  try {
+    const { DamagedReturn } = getModels(req.dbConnection);
+    const { id } = req.params;
+    const { status, supplierClaimRef = "", resolutionNotes = "" } = req.body;
+
+    const allowed = ["Pending Action", "Claimed from Supplier", "Scrapped"];
+    if (!allowed.includes(status)) {
+      return res.status(400).json({ success: false, message: "Invalid status" });
+    }
+
+    const record = await DamagedReturn.findByIdAndUpdate(
+      id,
+      {
+        status,
+        supplierClaimRef: String(supplierClaimRef || "").trim(),
+        resolutionNotes: String(resolutionNotes || "").trim(),
+        resolvedBy: status === "Pending Action" ? null : req.user._id,
+        resolvedAt: status === "Pending Action" ? null : new Date()
+      },
+      { new: true }
+    ).populate("resolvedBy", "name email");
+
+    if (!record) {
+      return res.status(404).json({ success: false, message: "Damaged return record not found" });
+    }
+
+    res.json({ success: true, damagedReturn: record });
+  } catch (error) {
+    console.error("Error updating damaged return status:", error);
+    res.status(500).json({
+      success: false,
+      message: "Error updating damaged return status",
       error: error.message
     });
   }

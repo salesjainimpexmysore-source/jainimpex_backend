@@ -6,15 +6,24 @@ const creditNoteSchema = new mongoose.Schema({
     unique: true
   },
   
-  // Reference to original invoice
+  // Return mode: against a CRM invoice OR manual (old/unbilled stock)
+  returnMode: {
+    type: String,
+    enum: ["invoice", "manual"],
+    default: "invoice"
+  },
+
+  // Reference to original invoice (required only when returnMode === "invoice")
   originalInvoice: {
     type: mongoose.Schema.Types.ObjectId,
     ref: "DealerInvoice",
-    required: true
+    required: false,
+    default: null
   },
   originalInvoiceNumber: {
     type: String,
-    required: true
+    required: false,
+    default: null
   },
   
   // Dealer Information
@@ -98,6 +107,32 @@ const creditNoteSchema = new mongoose.Schema({
         default: 0,
         min: 0
       },
+      condition: {
+        type: String,
+        enum: ["Good", "Damaged"],
+        default: "Good"
+      },
+      mrp: {
+        type: Number,
+        default: null
+      },
+      discountPercentage: {
+        type: Number,
+        default: 0,
+        min: 0,
+        max: 100
+      },
+      deductionPercentage: {
+        type: Number,
+        default: 0,
+        min: 0,
+        max: 100
+      },
+      deductionAmount: {
+        type: Number,
+        default: 0,
+        min: 0
+      },
       reason: String
     }
   ],
@@ -119,11 +154,13 @@ const creditNoteSchema = new mongoose.Schema({
   // Financial Calculations
   originalInvoiceAmount: {
     type: Number,
-    required: true
+    required: false,
+    default: 0
   },
   remainingAmount: {
     type: Number,
-    required: true
+    required: false,
+    default: 0
   },
   
   // Additional Information

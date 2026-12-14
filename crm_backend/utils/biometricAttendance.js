@@ -126,30 +126,54 @@ const clearAutomaticAbsenceDecision = (attendance) => {
  */
 export const processBiometricPunches = async (
   db,
-  { batchLimit = 5000, punchAtRange = null, mappingRetryLimit = 250 } = {}
+  { batchLimit = 5000, punchAtRange = null, mappingRetryLimit = 250, cardNumbers = null } = {}
 ) => {
   const { BiometricPunch, Employee, Attendance, Leave } = getModels(db);
   const rangeFilter = punchAtRange
     ? { punchAt: { $gte: new Date(punchAtRange.start), $lt: new Date(punchAtRange.end) } }
     : {};
 
-  // Unmapped rows are removed from the main queue, then retried separately in
-  // oldest-attempt order. This keeps them replayable without allowing a large
-  // unmapped backlog to starve new valid punches.
-  const mappingRetryQuery = mappingRetryLimit > 0
-    ? BiometricPunch.find({ processed: true, unmapped: true, ...rangeFilter })
-        .sort({ lastMappingAttemptAt: 1, punchAt: 1 })
-        .limit(mappingRetryLimit)
-        .lean()
-    : Promise.resolve([]);
-  const [newPending, mappingRetries] = await Promise.all([
-    BiometricPunch.find({ processed: false, ...rangeFilter })
+  let candidates = [];
+  if (Array.isArray(cardNumbers) && cardNumbers.length > 0) {
+    // Immediate targeted replay for a newly registered/updated employee card
+    const strippedSet = new Set(
+      cardNumbers.map((c) => stripZeros(c)).filter(Boolean)
+    );
+    const regexList = [...strippedSet].map(
+      (s) => new RegExp(`^0*${s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`)
+    );
+    const exactSet = [...new Set(cardNumbers.map((c) => String(c || '').trim()).filter(Boolean))];
+    const cardQuery = regexList.length > 0
+      ? { $or: [{ cardNo: { $in: exactSet } }, { cardNo: { $in: regexList } }] }
+      : { cardNo: { $in: exactSet } };
+    candidates = await BiometricPunch.find({
+      ...rangeFilter,
+      $and: [
+        cardQuery,
+        { $or: [{ processed: false }, { unmapped: true }] },
+      ],
+    })
       .sort({ punchAt: 1 })
-      .limit(batchLimit)
-      .lean(),
-    mappingRetryQuery,
-  ]);
-  const candidates = [...newPending, ...mappingRetries];
+      .lean();
+  } else {
+    // Unmapped rows are removed from the main queue, then retried separately in
+    // oldest-attempt order. This keeps them replayable without allowing a large
+    // unmapped backlog to starve new valid punches.
+    const mappingRetryQuery = mappingRetryLimit > 0
+      ? BiometricPunch.find({ processed: true, unmapped: true, ...rangeFilter })
+          .sort({ lastMappingAttemptAt: 1, punchAt: 1 })
+          .limit(mappingRetryLimit)
+          .lean()
+      : Promise.resolve([]);
+    const [newPending, mappingRetries] = await Promise.all([
+      BiometricPunch.find({ processed: false, ...rangeFilter })
+        .sort({ punchAt: 1 })
+        .limit(batchLimit)
+        .lean(),
+      mappingRetryQuery,
+    ]);
+    candidates = [...newPending, ...mappingRetries];
+  }
 
   if (candidates.length === 0) {
     return {

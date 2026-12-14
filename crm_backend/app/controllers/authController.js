@@ -135,6 +135,14 @@ export const sendOTP = async (req, res) => {
       });
     }
 
+    const appEnabled = found.filter(({ dealer }) => dealer.isActive !== false && dealer.appAccess !== false);
+    if (appEnabled.length === 0) {
+      return res.status(403).json({
+        success: false,
+        message: 'App access is not enabled for your dealer account. Please contact admin.',
+      });
+    }
+
     // Generate OTP and store it with TTL
     const otp = Math.floor(100000 + Math.random() * 900000).toString();
     saveOTP(normalizePhone(phone), otp);
@@ -189,7 +197,7 @@ export const verifyOTP = async (req, res) => {
       found.map(async ({ company, dealer }) => {
         try {
           const user = await findOrCreateUser(dealer, company);
-          if (user.status !== 'Active' || dealer.isActive === false) {
+          if (user.status !== 'Active' || dealer.isActive === false || dealer.appAccess === false) {
             return null;
           }
           const sessionId = crypto.randomUUID();
@@ -233,7 +241,10 @@ export const verifyOTP = async (req, res) => {
     const validCompanies = companies.filter(Boolean);
 
     if (validCompanies.length === 0) {
-      return res.status(500).json({ success: false, message: 'Failed to process login' });
+      return res.status(403).json({
+        success: false,
+        message: 'App access is not enabled for your dealer account. Please contact admin.',
+      });
     }
 
     // Set cookie for the first company (backward compat)
