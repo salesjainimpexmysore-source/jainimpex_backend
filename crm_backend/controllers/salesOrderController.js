@@ -1549,16 +1549,16 @@ export const createSalesOrder = async (req, res) => {
     StockArrivalService.schedulePendingRefresh(req.dbConnection, res);
 
     if (creditOverlimitSnapshot.isOverlimit) {
-      try {
-        await notifyCreditLimitExceeded(
+      setImmediate(() => {
+        notifyCreditLimitExceeded(
           dealerData.name,
           orderNumber,
           creditOverlimitSnapshot.overlimitAmount,
           req.company
-        );
-      } catch (notificationError) {
-        console.error('Credit-limit notification failed:', notificationError.message);
-      }
+        ).catch((notificationError) => {
+          console.error('Credit-limit notification failed:', notificationError.message);
+        });
+      });
     }
 
     // Populate the created order for response
@@ -4229,41 +4229,44 @@ export async function createSingleSalesOrder(dbConnection, orderData, userId, co
 
   const notificationTitle = 'Sales Order Created';
   const notificationMessage = `Sales order ${salesOrder.orderNumber} has been created for you. Total: Rs. ${(salesOrder.totalAmount || 0).toLocaleString('en-IN')}.`;
-  try {
-    await Notification.create({
-      dealer: salesOrder.dealer,
-      type: 'order_status',
-      title: notificationTitle,
-      message: notificationMessage,
-      orderId: salesOrder._id,
-      orderNumber: salesOrder.orderNumber,
-      status: salesOrder.status,
-      priority: 'high',
-      metadata: { originalType: 'sales_order_created' }
-    });
-    if (dealerData.fcmToken) {
-      await sendPushNotification({
-        token: dealerData.fcmToken,
+  // Run notifications non-blocking after saving so external push/FCM calls never delay or time out order creation
+  setImmediate(async () => {
+    try {
+      await Notification.create({
+        dealer: salesOrder.dealer,
+        type: 'order_status',
         title: notificationTitle,
-        body: notificationMessage,
-        data: {
-          type: 'order_status',
-          orderId: salesOrder._id.toString(),
-          orderNumber: salesOrder.orderNumber
-        }
+        message: notificationMessage,
+        orderId: salesOrder._id,
+        orderNumber: salesOrder.orderNumber,
+        status: salesOrder.status,
+        priority: 'high',
+        metadata: { originalType: 'sales_order_created' }
       });
+      if (dealerData.fcmToken) {
+        await sendPushNotification({
+          token: dealerData.fcmToken,
+          title: notificationTitle,
+          body: notificationMessage,
+          data: {
+            type: 'order_status',
+            orderId: salesOrder._id.toString(),
+            orderNumber: salesOrder.orderNumber
+          }
+        });
+      }
+      if (creditOverlimitData.isOverlimit) {
+        await notifyCreditLimitExceeded(
+          dealerData.name,
+          salesOrder.orderNumber,
+          creditOverlimitData.overlimitAmount,
+          company
+        );
+      }
+    } catch (notificationError) {
+      console.error('Split Sales Order notification failed:', notificationError.message);
     }
-    if (creditOverlimitData.isOverlimit) {
-      await notifyCreditLimitExceeded(
-        dealerData.name,
-        salesOrder.orderNumber,
-        creditOverlimitData.overlimitAmount,
-        company
-      );
-    }
-  } catch (notificationError) {
-    console.error('Split Sales Order notification failed:', notificationError.message);
-  }
+  });
 
   // Populate the created order for response
   const populatedOrder = await SalesOrder.findById(salesOrder._id)
