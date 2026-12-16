@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { generatePrefixedDocumentNumber } from "../utils/documentNumberService.js";
 
 const dealerSchema = new mongoose.Schema(
   {
@@ -351,15 +352,16 @@ const dealerSchema = new mongoose.Schema(
   }
 );
 
-// Generate dealer code
+// Generate dealer code atomically via Counter
 dealerSchema.statics.generateDealerCode = async function () {
   try {
-    const lastDealer = await this.findOne().sort({ createdAt: -1 });
-    if (lastDealer && lastDealer.code) {
-      const lastNumber = parseInt(lastDealer.code.replace("DLR", ""));
-      return `DLR${String(lastNumber + 1).padStart(4, "0")}`;
-    }
-    return "DLR1001";
+    return await generatePrefixedDocumentNumber(this.db, {
+      counterId: "dealer-code",
+      Model: this,
+      field: "code",
+      prefix: "DLR",
+      padLength: 4,
+    });
   } catch (error) {
     console.error("Error generating dealer code:", error);
     return `DLR${Date.now().toString().slice(-4)}`;

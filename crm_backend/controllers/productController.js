@@ -236,117 +236,126 @@ export const getProducts = async (req, res) => {
     // Order/invoice forms request includeStock=false because they load live
     // warehouse stock separately. Skip the movement scan entirely in that mode.
     const productIds = products.map(p => p._id);
-    const allStockMovements = shouldIncludeStock
-      ? await StockMovement.find({ productId: { $in: productIds } }).lean()
-      : [];
-    
-    // Group movements by product and warehouse
-    const productWarehouseMap = {};
-    allStockMovements.forEach(movement => {
-      const productId = movement.productId.toString();
-      const warehouseId = movement.warehouseId?.toString();
-      
-      if (!warehouseId) return;
-      
-      const key = `${productId}-${warehouseId}`;
-      if (!productWarehouseMap[key]) {
-        productWarehouseMap[key] = [];
-      }
-      productWarehouseMap[key].push(movement);
-    });
-    
-    // Calculate stock for all products
-    const productsWithStock = shouldIncludeStock
-      ? await Promise.all(
-      products.map(async (product) => {
-        try {
-          const productId = product._id.toString();
-          
-          // Get unique warehouses for this product
-          const warehouseIds = new Set();
-          allStockMovements.forEach(m => {
-            if (m.productId.toString() === productId && m.warehouseId) {
-              warehouseIds.add(m.warehouseId.toString());
-            }
-          });
-          
-          let totalStock = 0;
-          let totalDamaged = 0;
-          let totalBlocked = 0;
-          
-          // Calculate stock for each warehouse
-          for (const warehouseId of warehouseIds) {
-            const key = `${productId}-${warehouseId}`;
-            const movements = productWarehouseMap[key] || [];
-            
-            // Aggregate movement direction/quantity is authoritative. Stored
-            // balance is an audit snapshot and may be backdated.
-            const currentStock = movements.reduce((balance, movement) => (
-              movement.type === 'IN'
-                ? balance + Number(movement.quantity || 0)
-                : balance - Number(movement.quantity || 0)
-            ), 0);
-            totalStock += currentStock;
-            
-            // Calculate blocked stock from movements
-            const blockedMovements = movements.filter(m => 
-              m.type === 'OUT' && 
-              m.referenceType === 'SALE' && 
-              m.remarks && 
-              m.remarks.includes('Stock Blocked')
-            );
-            const unblockedMovements = movements.filter(m => 
-              m.type === 'IN' && 
-              m.referenceType === 'SALE' && 
-              m.remarks && 
-              m.remarks.includes('Stock Unblocked')
-            );
-            
-            let blockedQty = 0;
-            blockedMovements.forEach(m => blockedQty += m.quantity || 0);
-            unblockedMovements.forEach(m => blockedQty -= m.quantity || 0);
-            totalBlocked += Math.max(0, blockedQty);
-            
-            // Calculate damaged stock from GRN movements
-            const damagedMovements = movements.filter(m => 
-              m.referenceType === 'GRN' && 
-              m.remarks && 
-              m.remarks.toLowerCase().includes('damage')
-            );
-            damagedMovements.forEach(m => totalDamaged += Math.abs(m.quantity || 0));
+    const stockSummaryByProduct = new Map();
+
+    if (shouldIncludeStock && productIds.length > 0) {
+      const aggregatedStock = await StockMovement.aggregate([
+        {
+          $match: {
+            productId: { $in: productIds },
+            warehouseId: { $ne: null }
           }
-          
-          // Usable StockMovement quantity already excludes damaged GRN units and
-          // includes SALE reservation OUT/IN rows.
-          const netStock = totalStock;
-          
+        },
+        {
+          $group: {
+            _id: { productId: "$productId", warehouseId: "$warehouseId" },
+            currentStock: {
+              $sum: {
+                $cond: [
+                  { $eq: ["$type", "IN"] },
+                  { $ifNull: ["$quantity", 0] },
+                  { $multiply: [-1, { $ifNull: ["$quantity", 0] }] }
+                ]
+              }
+            },
+            blockedOut: {
+              $sum: {
+                $cond: [
+                  {
+                    $and: [
+                      { $eq: ["$type", "OUT"] },
+                      { $eq: ["$referenceType", "SALE"] },
+                      {
+                        $regexMatch: {
+                          input: { $ifNull: ["$remarks", ""] },
+                          regex: "Stock Blocked"
+                        }
+                      }
+                    ]
+                  },
+                  { $ifNull: ["$quantity", 0] },
+                  0
+                ]
+              }
+            },
+            blockedIn: {
+              $sum: {
+                $cond: [
+                  {
+                    $and: [
+                      { $eq: ["$type", "IN"] },
+                      { $eq: ["$referenceType", "SALE"] },
+                      {
+                        $regexMatch: {
+                          input: { $ifNull: ["$remarks", ""] },
+                          regex: "Stock Unblocked"
+                        }
+                      }
+                    ]
+                  },
+                  { $ifNull: ["$quantity", 0] },
+                  0
+                ]
+              }
+            },
+            damagedStock: {
+              $sum: {
+                $cond: [
+                  {
+                    $and: [
+                      { $eq: ["$referenceType", "GRN"] },
+                      {
+                        $regexMatch: {
+                          input: { $ifNull: ["$remarks", ""] },
+                          regex: "damage",
+                          options: "i"
+                        }
+                      }
+                    ]
+                  },
+                  { $abs: { $ifNull: ["$quantity", 0] } },
+                  0
+                ]
+              }
+            }
+          }
+        }
+      ]);
+
+      for (const row of aggregatedStock) {
+        const pid = String(row._id.productId);
+        const entry = stockSummaryByProduct.get(pid) || {
+          totalStock: 0,
+          damagedStock: 0,
+          blockedStock: 0
+        };
+        entry.totalStock += Number(row.currentStock || 0);
+        entry.damagedStock += Number(row.damagedStock || 0);
+        entry.blockedStock += Math.max(0, Number(row.blockedOut || 0) - Number(row.blockedIn || 0));
+        stockSummaryByProduct.set(pid, entry);
+      }
+    }
+
+    const productsWithStock = shouldIncludeStock
+      ? products.map((product) => {
+          const summary = stockSummaryByProduct.get(String(product._id)) || {
+            totalStock: 0,
+            damagedStock: 0,
+            blockedStock: 0
+          };
+          const netStock = summary.totalStock;
           return {
             ...product.toObject(),
             stockInfo: {
-              totalStock,
-              damagedStock: totalDamaged,
-              blockedStock: totalBlocked,
+              totalStock: summary.totalStock,
+              damagedStock: summary.damagedStock,
+              blockedStock: summary.blockedStock,
               availableStock: Math.max(0, netStock),
               isLowStock: product.minStockLevel && netStock <= product.minStockLevel,
               minStockLevel: product.minStockLevel || 0
             }
           };
-        } catch (error) {
-          console.error(`Error fetching stock for product ${product._id}:`, error);
-          return {
-            ...product.toObject(),
-            stockInfo: {
-              totalStock: 0,
-              damagedStock: 0,
-              blockedStock: 0,
-              availableStock: 0,
-              isLowStock: false,
-              minStockLevel: product.minStockLevel || 0
-            }
-          };
-        }
-      })
-    )
+        })
       : products.map(product => product.toObject());
 
     res.json({

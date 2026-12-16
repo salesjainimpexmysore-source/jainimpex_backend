@@ -8,6 +8,7 @@ import { warehouseSchema } from '../models/Warehouse.js';
 import { productSchema } from '../models/Product.js';
 import { userSchema } from '../models/User.js';
 import { assertPeriodOpen, handlePeriodLockError } from '../services/periodLockService.js';
+import { generatePrefixedDocumentNumber } from '../utils/documentNumberService.js';
 import mongoose from 'mongoose';
 
 // Helper function to get models from company-specific connection
@@ -501,7 +502,7 @@ export const createGRN = async (req, res) => {
   }
 };
 
-// Helper to generate PO number for auto-created POs (matches existing format, retry-safe)
+// Helper to generate PO number for auto-created POs atomically via Counter
 const generatePONumber = async (dbConnection) => {
   const { PurchaseOrder } = getModels(dbConnection);
   const date = new Date();
@@ -510,20 +511,13 @@ const generatePONumber = async (dbConnection) => {
   const day = String(date.getDate()).padStart(2, "0");
   const datePrefix = `PO-${year}${month}${day}-`;
 
-  // Get count of ALL POs with today's prefix
-  const count = await PurchaseOrder.countDocuments({ poNumber: { $regex: `^${datePrefix}` } });
-  let nextSeq = count + 1;
-
-  // Retry loop to find unused number
-  for (let attempt = 0; attempt < 20; attempt++) {
-    const poNumber = `${datePrefix}${String(nextSeq).padStart(3, "0")}`;
-    const exists = await PurchaseOrder.findOne({ poNumber }).lean();
-    if (!exists) return poNumber;
-    nextSeq++;
-  }
-
-  // Fallback: timestamp to guarantee uniqueness
-  return `${datePrefix}T${Date.now().toString().slice(-5)}`;
+  return await generatePrefixedDocumentNumber(dbConnection, {
+    counterId: `purchase-order-${year}${month}${day}`,
+    Model: PurchaseOrder,
+    field: "poNumber",
+    prefix: datePrefix,
+    padLength: 3,
+  });
 };
 
 // ─── STAGE 2: INSPECT GRN (completes the GRN, updates stock, creates POs for shortage) ───
@@ -1053,7 +1047,8 @@ export const getGRNs = async (req, res) => {
       .populate('createdBy', 'name email')
       .sort({ createdAt: -1 })
       .skip(skip)
-      .limit(limitNum);
+      .limit(limitNum)
+      .lean();
 
     // Get total count
     const totalRecords = await GRN.countDocuments(query);

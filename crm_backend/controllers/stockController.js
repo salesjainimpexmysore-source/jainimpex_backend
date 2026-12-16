@@ -989,14 +989,38 @@ export const getStockTransfers = async (req, res) => {
       query.status = status;
     }
 
-    const movements = await StockMovement.find(query)
-      .populate('productId', 'productCode itemName HSNCode rateSlabs')
-      .populate('warehouseId', 'name address')
-      .populate('createdBy', 'name')
-      .sort({ date: -1 });
+    const pageNum = Math.max(1, parseInt(page) || 1);
+    const limitNum = Math.min(100, Math.max(1, parseInt(limit) || 20));
+    const startIndex = (pageNum - 1) * limitNum;
 
-    // Group by transfer ID
+    // Paginate distinct transfer referenceNos in MongoDB before populating
+    const [refFacet] = await StockMovement.aggregate([
+      { $match: query },
+      { $group: { _id: '$referenceNo', latestDate: { $max: '$date' } } },
+      { $sort: { latestDate: -1 } },
+      {
+        $facet: {
+          total: [{ $count: 'count' }],
+          page: [{ $skip: startIndex }, { $limit: limitNum }]
+        }
+      }
+    ]);
+
+    const totalTransfers = refFacet?.total?.[0]?.count || 0;
+    const pageRefs = (refFacet?.page || []).map((r) => r._id);
+
+    const movements = pageRefs.length > 0
+      ? await StockMovement.find({ ...query, referenceNo: { $in: pageRefs } })
+          .populate('productId', 'productCode itemName HSNCode rateSlabs')
+          .populate('warehouseId', 'name address')
+          .populate('createdBy', 'name')
+          .sort({ date: -1 })
+          .lean()
+      : [];
+
+    // Group by transfer ID (preserving pageRefs order)
     const transfers = {};
+    pageRefs.forEach((ref) => { transfers[ref] = null; });
     movements.forEach(movement => {
       if (!transfers[movement.referenceNo]) {
         transfers[movement.referenceNo] = {
@@ -1015,9 +1039,9 @@ export const getStockTransfers = async (req, res) => {
       }
 
       if (movement.type === 'OUT') {
-        transfers[movement.referenceNo].fromWarehouse = movement.warehouseId._id || movement.warehouseId;
+        transfers[movement.referenceNo].fromWarehouse = movement.warehouseId?._id || movement.warehouseId;
       } else if (movement.type === 'IN') {
-        transfers[movement.referenceNo].toWarehouse = movement.warehouseId._id || movement.warehouseId;
+        transfers[movement.referenceNo].toWarehouse = movement.warehouseId?._id || movement.warehouseId;
       }
 
       // Only count OUT movements for total items (since IN and OUT are paired)
@@ -1033,25 +1057,19 @@ export const getStockTransfers = async (req, res) => {
       });
     });
 
-    const transferList = Object.values(transfers);
+    const paginatedData = pageRefs.map((ref) => transfers[ref]).filter(Boolean);
 
-    // Pagination
-    const pageNum = parseInt(page);
-    const limitNum = parseInt(limit);
-    const startIndex = (pageNum - 1) * limitNum;
-    const endIndex = pageNum * limitNum;
-
-    const paginatedData = transferList.slice(startIndex, endIndex);
+    const totalPages = Math.ceil(totalTransfers / limitNum);
 
     res.json({
       success: true,
       data: paginatedData,
       pagination: {
         currentPage: pageNum,
-        totalPages: Math.ceil(transferList.length / limitNum),
-        totalRecords: transferList.length,
-        hasNextPage: endIndex < transferList.length,
-        hasPrevPage: startIndex > 0,
+        totalPages,
+        totalRecords: totalTransfers,
+        hasNextPage: pageNum < totalPages,
+        hasPrevPage: pageNum > 1,
         limit: limitNum
       }
     });

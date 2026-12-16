@@ -156,16 +156,22 @@ export const approveOrderRequest = async (req, res) => {
     const db = getCompanyConnection(company);
     const { DealerOrderRequest } = getModels(db);
 
-    const request = await DealerOrderRequest.findById(req.params.id);
-    if (!request) return res.status(404).json({ success: false, message: 'Request not found' });
-    if (request.status !== 'Pending') {
-      return res.status(400).json({ success: false, message: `Cannot approve a ${request.status} request` });
+    const request = await DealerOrderRequest.findOneAndUpdate(
+      { _id: req.params.id, status: 'Pending' },
+      {
+        $set: {
+          status: 'Approved',
+          approvedAt: new Date(),
+          approvedBy: req.user._id,
+        }
+      },
+      { new: true }
+    );
+    if (!request) {
+      const existing = await DealerOrderRequest.findById(req.params.id).select('status').lean();
+      if (!existing) return res.status(404).json({ success: false, message: 'Request not found' });
+      return res.status(409).json({ success: false, message: `Cannot approve a ${existing.status} request` });
     }
-
-    request.status     = 'Approved';
-    request.approvedAt = new Date();
-    request.approvedBy = req.user._id;
-    await request.save();
 
     // Notify dealer (push)
     try {
@@ -210,18 +216,24 @@ export const rejectOrderRequest = async (req, res) => {
     const db = getCompanyConnection(company);
     const { DealerOrderRequest } = getModels(db);
 
-    const request = await DealerOrderRequest.findById(req.params.id);
-    if (!request) return res.status(404).json({ success: false, message: 'Request not found' });
-    if (request.status !== 'Pending') {
-      return res.status(400).json({ success: false, message: `Cannot reject a ${request.status} request` });
-    }
-
     const { reason = '' } = req.body;
-    request.status          = 'Rejected';
-    request.rejectedAt      = new Date();
-    request.rejectedBy      = req.user._id;
-    request.rejectionReason = reason;
-    await request.save();
+    const request = await DealerOrderRequest.findOneAndUpdate(
+      { _id: req.params.id, status: 'Pending' },
+      {
+        $set: {
+          status: 'Rejected',
+          rejectedAt: new Date(),
+          rejectedBy: req.user._id,
+          rejectionReason: reason,
+        }
+      },
+      { new: true }
+    );
+    if (!request) {
+      const existing = await DealerOrderRequest.findById(req.params.id).select('status').lean();
+      if (!existing) return res.status(404).json({ success: false, message: 'Request not found' });
+      return res.status(409).json({ success: false, message: `Cannot reject a ${existing.status} request` });
+    }
 
     // Notify dealer (push)
     try {

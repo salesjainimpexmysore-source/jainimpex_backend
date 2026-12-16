@@ -3,7 +3,7 @@ import rateLimit from 'express-rate-limit';
 
 export const generalLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 5000, // limit each IP to 5000 requests per windowMs
+  max: 20000, // Accommodates 20+ concurrent office users behind a shared NAT IP
   message: {
     success: false,
     message: 'Too many requests from this IP, please try again after 15 minutes'

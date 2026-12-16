@@ -185,14 +185,19 @@ export const approveClaim = asyncHandler(async (req, res) => {
     approvalDate: new Date(),
   };
 
-  const updatedClaim = await Claim.findByIdAndUpdate(
-    req.params.id,
+  const updatedClaim = await Claim.findOneAndUpdate(
+    { _id: req.params.id, status: "pending" },
     updateData,
     { new: true, runValidators: true }
   )
     .populate("type", "name maxAmount")
     .populate("createdBy", "name email")
     .populate("approvedBy", "name email");
+
+  if (!updatedClaim) {
+    res.status(409);
+    throw new Error("Claim has already been processed by another user");
+  }
 
   res.json({
     success: true,
@@ -231,14 +236,19 @@ export const updateClaimPayment = asyncHandler(async (req, res) => {
     ...(paymentStatus === "paid" && { paymentDate: new Date() }),
   };
 
-  const updatedClaim = await Claim.findByIdAndUpdate(
-    req.params.id,
+  const updatedClaim = await Claim.findOneAndUpdate(
+    { _id: req.params.id, status: "pending" },
     updateData,
     { new: true, runValidators: true }
   )
     .populate("type", "name maxAmount")
     .populate("createdBy", "name email")
     .populate("approvedBy", "name email");
+
+  if (!updatedClaim) {
+    res.status(409);
+    throw new Error("Claim has already been processed by another user");
+  }
 
   res.json({
     success: true,

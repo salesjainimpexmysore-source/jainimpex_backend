@@ -204,6 +204,9 @@ export const createWarehouse = async (req, res) => {
 
     const warehouse = new Warehouse(warehouseData);
     const savedWarehouse = await warehouse.save();
+    if (savedWarehouse.isDefault) {
+      await Warehouse.updateMany({ _id: { $ne: savedWarehouse._id }, isDefault: true }, { $set: { isDefault: false } });
+    }
     
     // Populate the saved warehouse
     await savedWarehouse.populate("region", "name code");
@@ -317,6 +320,9 @@ export const updateWarehouse = async (req, res) => {
     if (country) warehouse.address.country = country;
 
     const updatedWarehouse = await warehouse.save();
+    if (updatedWarehouse.isDefault) {
+      await Warehouse.updateMany({ _id: { $ne: updatedWarehouse._id }, isDefault: true }, { $set: { isDefault: false } });
+    }
     await updatedWarehouse.populate("region", "name code");
     await updatedWarehouse.populate("createdBy", "name email");
 

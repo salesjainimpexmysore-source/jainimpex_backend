@@ -8,6 +8,8 @@ import { supplierLedgerSchema } from "../models/SupplierLedger.js";
 import StockMovementService from "../services/stockMovementService.js";
 import { createDebitNoteEntry, reverseDebitNoteEntry } from "../services/accountingService.js";
 import { assertPeriodOpen, handlePeriodLockError } from "../services/periodLockService.js";
+import { generatePrefixedDocumentNumber } from "../utils/documentNumberService.js";
+import { withPartyLedgerLock } from "../utils/ledgerLockService.js";
 import mongoose from "mongoose";
 
 const getModels = (dbConnection) => {
@@ -193,32 +195,34 @@ const applyDebitNoteApprovalEffects = async (debitNote, dbConnection, userId, { 
 
   if (!existingLedger) {
     const supplierId = debitNote.supplier?._id || debitNote.supplier;
-    const supplier = await Supplier.findById(supplierId).session(session).lean();
-    const lastEntry = await SupplierLedger.findOne(
-      { supplier: supplierId },
-      {},
-      { sort: { createdAt: -1 } }
-    ).session(session);
-    const prevBal = lastEntry ? lastEntry.runningBalance : 0;
-    const amt = Number(debitNote.totalAmount || 0);
+    await withPartyLedgerLock(dbConnection, 'SUPPLIER', supplierId, async () => {
+      const supplier = await Supplier.findById(supplierId).session(session).lean();
+      const lastEntry = await SupplierLedger.findOne(
+        { supplier: supplierId },
+        {},
+        { sort: { createdAt: -1 } }
+      ).session(session);
+      const prevBal = lastEntry ? lastEntry.runningBalance : 0;
+      const amt = Number(debitNote.totalAmount || 0);
 
-    const ledgerEntry = new SupplierLedger({
-      supplier: supplierId,
-      supplierName: supplier?.name || debitNote.supplierName,
-      supplierCode: supplier?.code || debitNote.supplierCode,
-      entryDate: debitNote.debitNoteDate || new Date(),
-      transactionType: "Debit Note",
-      invoice: debitNote.supplierInvoice,
-      invoiceNumber: debitNote.supplierInvoiceNumber,
-      debitNote: debitNote._id,
-      debitNoteNumber: debitNote.debitNoteNumber,
-      debitAmount: 0,
-      creditAmount: amt,
-      runningBalance: prevBal - amt,
-      description: `Debit Note ${debitNote.debitNoteNumber} approved (${debitNote.reason})`,
-      createdBy: userId
+      const ledgerEntry = new SupplierLedger({
+        supplier: supplierId,
+        supplierName: supplier?.name || debitNote.supplierName,
+        supplierCode: supplier?.code || debitNote.supplierCode,
+        entryDate: debitNote.debitNoteDate || new Date(),
+        transactionType: "Debit Note",
+        invoice: debitNote.supplierInvoice,
+        invoiceNumber: debitNote.supplierInvoiceNumber,
+        debitNote: debitNote._id,
+        debitNoteNumber: debitNote.debitNoteNumber,
+        debitAmount: 0,
+        creditAmount: amt,
+        runningBalance: prevBal - amt,
+        description: `Debit Note ${debitNote.debitNoteNumber} approved (${debitNote.reason})`,
+        createdBy: userId
+      });
+      await ledgerEntry.save({ session });
     });
-    await ledgerEntry.save({ session });
   }
 
   await createDebitNoteEntry(debitNote, dbConnection, userId, { session, throwOnError: true });
@@ -265,31 +269,33 @@ const reverseDebitNoteApprovalEffects = async (debitNote, dbConnection, userId, 
     const amt = Number(origLedger.creditAmount || debitNote.totalAmount || 0);
     if (amt > 0) {
       const supplierId = debitNote.supplier?._id || debitNote.supplier;
-      const supplier = await Supplier.findById(supplierId).session(session).lean();
-      const lastEntry = await SupplierLedger.findOne(
-        { supplier: supplierId },
-        {},
-        { sort: { createdAt: -1 } }
-      ).session(session);
-      const prevBal = lastEntry ? lastEntry.runningBalance : 0;
+      await withPartyLedgerLock(dbConnection, 'SUPPLIER', supplierId, async () => {
+        const supplier = await Supplier.findById(supplierId).session(session).lean();
+        const lastEntry = await SupplierLedger.findOne(
+          { supplier: supplierId },
+          {},
+          { sort: { createdAt: -1 } }
+        ).session(session);
+        const prevBal = lastEntry ? lastEntry.runningBalance : 0;
 
-      const reversalEntry = new SupplierLedger({
-        supplier: supplierId,
-        supplierName: supplier?.name || debitNote.supplierName,
-        supplierCode: supplier?.code || debitNote.supplierCode,
-        entryDate: new Date(),
-        transactionType: "Adjustment",
-        invoice: debitNote.supplierInvoice,
-        invoiceNumber: debitNote.supplierInvoiceNumber,
-        debitNote: debitNote._id,
-        debitNoteNumber: debitNote.debitNoteNumber,
-        debitAmount: amt,
-        creditAmount: 0,
-        runningBalance: prevBal + amt,
-        description: `Debit Note ${debitNote.debitNoteNumber} Cancelled`,
-        createdBy: userId
+        const reversalEntry = new SupplierLedger({
+          supplier: supplierId,
+          supplierName: supplier?.name || debitNote.supplierName,
+          supplierCode: supplier?.code || debitNote.supplierCode,
+          entryDate: new Date(),
+          transactionType: "Adjustment",
+          invoice: debitNote.supplierInvoice,
+          invoiceNumber: debitNote.supplierInvoiceNumber,
+          debitNote: debitNote._id,
+          debitNoteNumber: debitNote.debitNoteNumber,
+          debitAmount: amt,
+          creditAmount: 0,
+          runningBalance: prevBal + amt,
+          description: `Debit Note ${debitNote.debitNoteNumber} Cancelled`,
+          createdBy: userId
+        });
+        await reversalEntry.save({ session });
       });
-      await reversalEntry.save({ session });
     }
   }
 
@@ -352,7 +358,8 @@ export const getDebitNotes = async (req, res) => {
         .populate("createdBy", "name email")
         .sort({ debitNoteDate: -1 })
         .skip(skip)
-        .limit(parseInt(limit)),
+        .limit(parseInt(limit))
+        .lean(),
       DebitNote.countDocuments(query)
     ]);
 
@@ -484,10 +491,16 @@ export const createDebitNote = async (req, res) => {
       );
     }
 
-    await session.startTransaction();
+    const currentYear = new Date().getFullYear();
+    const debitNoteNumber = await generatePrefixedDocumentNumber(req.dbConnection, {
+      counterId: `debit-note-${currentYear}`,
+      Model: DebitNote,
+      field: 'debitNoteNumber',
+      prefix: `DN-${currentYear}-`,
+      padLength: 4,
+    });
 
-    const timestamp = Date.now().toString().slice(-6);
-    const debitNoteNumber = `DN-${timestamp}`;
+    await session.startTransaction();
 
     const debitNote = new DebitNote({
       debitNoteNumber,

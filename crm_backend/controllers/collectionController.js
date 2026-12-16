@@ -9,6 +9,7 @@ import { dealerLedgerSchema } from '../models/DealerLedger.js';
 import { generateVoucherNumber, getFinancialYear } from '../services/voucherNumberService.js';
 import { requiresCashSplitting, validateCashTransaction, getSplitPreview } from '../services/cashSplittingService.js';
 import { postDealerReceipt } from '../services/dealerReceiptService.js';
+import { withPartyLedgerLock } from '../utils/ledgerLockService.js';
 
 const getModels = (dbConnection) => {
   return {
@@ -171,27 +172,28 @@ export const approveCollection = async (req, res) => {
 
     console.log('✅ Approving collection:', id, 'by', user.name);
 
-    const collection = await Collection.findById(id);
+    const collection = await Collection.findOneAndUpdate(
+      { _id: id, status: 'Pending' },
+      {
+        $set: {
+          status: 'Approved',
+          approvedBy: user._id,
+          approvedAt: new Date(),
+        }
+      },
+      { new: true }
+    );
 
     if (!collection) {
-      return res.status(404).json({
+      const existing = await Collection.findById(id).select('status').lean();
+      if (!existing) {
+        return res.status(404).json({ success: false, message: 'Collection not found' });
+      }
+      return res.status(409).json({
         success: false,
-        message: 'Collection not found'
+        message: `Collection is already ${existing.status.toLowerCase()}`
       });
     }
-
-    if (collection.status !== 'Pending') {
-      return res.status(400).json({
-        success: false,
-        message: `Collection is already ${collection.status.toLowerCase()}`
-      });
-    }
-
-    collection.status = 'Approved';
-    collection.approvedBy = user._id;
-    collection.approvedAt = new Date();
-
-    await collection.save();
 
     console.log(`✅ Collection approved: ${collection.collectionNumber}`);
 
@@ -240,28 +242,29 @@ export const rejectCollection = async (req, res) => {
       });
     }
 
-    const collection = await Collection.findById(id);
+    const collection = await Collection.findOneAndUpdate(
+      { _id: id, status: 'Pending' },
+      {
+        $set: {
+          status: 'Rejected',
+          rejectedBy: user._id,
+          rejectedAt: new Date(),
+          rejectionReason: reason,
+        }
+      },
+      { new: true }
+    );
 
     if (!collection) {
-      return res.status(404).json({
+      const existing = await Collection.findById(id).select('status').lean();
+      if (!existing) {
+        return res.status(404).json({ success: false, message: 'Collection not found' });
+      }
+      return res.status(409).json({
         success: false,
-        message: 'Collection not found'
+        message: `Collection is already ${existing.status.toLowerCase()}`
       });
     }
-
-    if (collection.status !== 'Pending') {
-      return res.status(400).json({
-        success: false,
-        message: `Collection is already ${collection.status.toLowerCase()}`
-      });
-    }
-
-    collection.status = 'Rejected';
-    collection.rejectedBy = user._id;
-    collection.rejectedAt = new Date();
-    collection.rejectionReason = reason;
-
-    await collection.save();
 
     console.log(`❌ Collection rejected: ${collection.collectionNumber}`);
 
@@ -677,26 +680,26 @@ function fmtCurrency(n) {
   return '₹' + Number(n || 0).toLocaleString('en-IN');
 }
 
-// Update account balance (same logic as voucherController)
+// Update account balance atomically via $inc
 async function updateAccountBalance(voucherType, transactionMode, bankAccountId, amount, dbConnection) {
   const { BankAccount, CashAccount } = getModels(dbConnection);
+  const numAmount = parseFloat(amount) || 0;
+  const delta = voucherType === 'Receipt' ? numAmount : voucherType === 'Payment' ? -numAmount : 0;
+  if (delta === 0) return;
 
   if (transactionMode === 'Cash') {
     const cashAccount = await CashAccount.getCashAccount();
     if (cashAccount) {
-      if (voucherType === 'Receipt') cashAccount.currentBalance += amount;
-      else if (voucherType === 'Payment') cashAccount.currentBalance -= amount;
-      cashAccount.lastUpdated = new Date();
-      await cashAccount.save();
+      await CashAccount.updateOne(
+        { _id: cashAccount._id },
+        { $inc: { currentBalance: delta }, $set: { lastUpdated: new Date() } }
+      );
     }
   } else if (bankAccountId) {
-    const bankAcc = await BankAccount.findById(bankAccountId);
-    if (bankAcc) {
-      if (voucherType === 'Receipt') bankAcc.currentBalance += amount;
-      else if (voucherType === 'Payment') bankAcc.currentBalance -= amount;
-      bankAcc.updatedAt = new Date();
-      await bankAcc.save();
-    }
+    await BankAccount.updateOne(
+      { _id: bankAccountId },
+      { $inc: { currentBalance: delta }, $set: { updatedAt: new Date() } }
+    );
   }
 }
 
@@ -706,41 +709,43 @@ async function createDealerLedgerEntryFromVoucher(voucher, userId, dbConnection)
 
   if (voucher.partyType !== 'Dealer' || !voucher.partyId) return;
 
-  const lastEntry = await DealerLedger.findOne({ dealer: voucher.partyId })
-    .sort({ entryDate: -1, createdAt: -1 });
+  await withPartyLedgerLock(dbConnection, 'DEALER', voucher.partyId, async () => {
+    const lastEntry = await DealerLedger.findOne({ dealer: voucher.partyId })
+      .sort({ entryDate: -1, createdAt: -1 });
 
-  const previousBalance = lastEntry ? lastEntry.runningBalance : 0;
-  const creditAmount = voucher.totalAmount;
-  const runningBalance = previousBalance - creditAmount;
+    const previousBalance = lastEntry ? lastEntry.runningBalance : 0;
+    const creditAmount = voucher.totalAmount;
+    const runningBalance = previousBalance - creditAmount;
 
-  let paymentMethod = voucher.transactionMode;
-  if (['Bank', 'NEFT', 'RTGS'].includes(paymentMethod)) paymentMethod = 'Bank Transfer';
+    let paymentMethod = voucher.transactionMode;
+    if (['Bank', 'NEFT', 'RTGS'].includes(paymentMethod)) paymentMethod = 'Bank Transfer';
 
-  const ledgerEntry = new DealerLedger({
-    dealer: voucher.partyId,
-    dealerName: voucher.partyName,
-    entryDate: voucher.voucherDate,
-    transactionType: 'Payment',
-    referenceType: 'Voucher',
-    referenceId: voucher._id,
-    referenceNumber: voucher.voucherNumber,
-    debitAmount: 0,
-    creditAmount,
-    paymentReceived: creditAmount,
-    runningBalance,
-    description: `Payment Received - ${voucher.voucherNumber} (${voucher.transactionMode})`,
-    remarks: voucher.narration || '',
-    paymentMethod,
-    chequeDetails: voucher.chequeNumber ? {
-      chequeNo: voucher.chequeNumber,
-      chequeDate: voucher.chequeDate,
-      status: voucher.chequeStatus || 'Pending',
-    } : undefined,
-    upiDetails: voucher.upiTransactionId ? {
-      transactionId: voucher.upiTransactionId,
-    } : undefined,
-    createdBy: userId,
+    const ledgerEntry = new DealerLedger({
+      dealer: voucher.partyId,
+      dealerName: voucher.partyName,
+      entryDate: voucher.voucherDate,
+      transactionType: 'Payment',
+      referenceType: 'Voucher',
+      referenceId: voucher._id,
+      referenceNumber: voucher.voucherNumber,
+      debitAmount: 0,
+      creditAmount,
+      paymentReceived: creditAmount,
+      runningBalance,
+      description: `Payment Received - ${voucher.voucherNumber} (${voucher.transactionMode})`,
+      remarks: voucher.narration || '',
+      paymentMethod,
+      chequeDetails: voucher.chequeNumber ? {
+        chequeNo: voucher.chequeNumber,
+        chequeDate: voucher.chequeDate,
+        status: voucher.chequeStatus || 'Pending',
+      } : undefined,
+      upiDetails: voucher.upiTransactionId ? {
+        transactionId: voucher.upiTransactionId,
+      } : undefined,
+      createdBy: userId,
+    });
+
+    await ledgerEntry.save();
   });
-
-  await ledgerEntry.save();
 }

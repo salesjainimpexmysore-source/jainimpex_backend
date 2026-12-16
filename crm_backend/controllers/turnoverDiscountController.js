@@ -306,7 +306,14 @@ export const deleteTurnoverDiscount = async (req, res) => {
 
 // Evaluate all active turnover discounts, persist achievements, and fire
 // notifications for newly-achieved period targets (single + multiple).
+const evaluateInFlight = new Map();
+
 export const evaluateAchievements = async (dbConnection, company) => {
+  const lockKey = `${dbConnection?.name || company || 'default'}`;
+  if (evaluateInFlight.has(lockKey)) {
+    return evaluateInFlight.get(lockKey);
+  }
+  const runPromise = (async () => {
   const models = getModels(dbConnection);
   const now = new Date();
   const docs = await models.TurnoverDiscount.find({ isActive: true });
@@ -375,6 +382,14 @@ export const evaluateAchievements = async (dbConnection, company) => {
       // still persist updated running amounts
       await td.save();
     }
+  }
+  })();
+
+  evaluateInFlight.set(lockKey, runPromise);
+  try {
+    return await runPromise;
+  } finally {
+    evaluateInFlight.delete(lockKey);
   }
 };
 

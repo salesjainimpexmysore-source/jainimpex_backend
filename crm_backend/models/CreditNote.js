@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { generatePrefixedDocumentNumber } from "../utils/documentNumberService.js";
 
 const creditNoteSchema = new mongoose.Schema({
   creditNoteNumber: {
@@ -216,57 +217,20 @@ const creditNoteSchema = new mongoose.Schema({
   timestamps: true
 });
 
-// Pre-save middleware to generate credit note number
+// Pre-save middleware to generate credit note number atomically via Counter
 creditNoteSchema.pre("save", async function(next) {
   if (this.isNew && !this.creditNoteNumber) {
     try {
-      // Use a more robust approach to generate sequential credit note number
-      let attempts = 0;
-      const maxAttempts = 10;
-      
-      while (attempts < maxAttempts) {
-        // Get the highest existing credit note number
-        const lastCreditNote = await this.constructor.findOne(
-          { creditNoteNumber: { $regex: /^CN-\d+$/ } },
-          {},
-          { sort: { 'creditNoteNumber': -1 } }
-        );
-        
-        let nextNumber = 1;
-        
-        if (lastCreditNote && lastCreditNote.creditNoteNumber) {
-          const parts = lastCreditNote.creditNoteNumber.split("-");
-          if (parts.length >= 2) {
-            const lastNum = parseInt(parts[1]);
-            if (!isNaN(lastNum) && lastNum > 0) {
-              nextNumber = lastNum + 1;
-            }
-          }
-        }
-        
-        const newCreditNoteNumber = `CN-${String(nextNumber).padStart(3, "0")}`;
-        
-        // Check if this number already exists (race condition protection)
-        const existingCreditNote = await this.constructor.findOne({ 
-          creditNoteNumber: newCreditNoteNumber 
-        });
-        
-        if (!existingCreditNote) {
-          this.creditNoteNumber = newCreditNoteNumber;
-          break;
-        }
-        
-        attempts++;
-        
-        // If we've tried too many times, use timestamp fallback
-        if (attempts >= maxAttempts) {
-          this.creditNoteNumber = `CN-${Date.now().toString().slice(-6)}`;
-          break;
-        }
-      }
+      const currentYear = new Date().getFullYear();
+      this.creditNoteNumber = await generatePrefixedDocumentNumber(this.db, {
+        counterId: `credit-note-${currentYear}`,
+        Model: this.constructor,
+        field: "creditNoteNumber",
+        prefix: `CN-${currentYear}-`,
+        padLength: 4,
+      });
     } catch (error) {
       console.error("Error generating credit note number:", error);
-      // Fallback to timestamp-based number if generation fails
       this.creditNoteNumber = `CN-${Date.now().toString().slice(-6)}`;
     }
   }

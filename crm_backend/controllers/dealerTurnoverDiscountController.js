@@ -68,7 +68,7 @@ const resolveDealerIds = async (models, td) => {
   return null;
 };
 
-// Compute sales turnover from approved dealer invoices within [start, end]
+// Compute sales turnover from approved dealer invoices within [start, end] via MongoDB $group
 const computeDealerTurnover = async (models, dealerIdSet, start, end) => {
   const query = {
     invoiceDate: { $gte: start, $lte: end },
@@ -77,11 +77,12 @@ const computeDealerTurnover = async (models, dealerIdSet, start, end) => {
   };
   if (dealerIdSet) query.dealer = { $in: dealerIdSet };
 
-  const invoices = await models.DealerInvoice.find(query)
-    .select('totalAmount dealer')
-    .lean();
+  const [agg] = await models.DealerInvoice.aggregate([
+    { $match: query },
+    { $group: { _id: null, total: { $sum: { $ifNull: ['$totalAmount', 0] } } } }
+  ]);
 
-  return invoices.reduce((sum, inv) => sum + (inv.totalAmount || 0), 0);
+  return agg?.total || 0;
 };
 
 // Compute progress for display

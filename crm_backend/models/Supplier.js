@@ -1,5 +1,6 @@
 // models/Supplier.js
 import mongoose from "mongoose";
+import { generatePrefixedDocumentNumber } from "../utils/documentNumberService.js";
 
 const supplierSchema = new mongoose.Schema(
   {
@@ -215,12 +216,14 @@ supplierSchema.pre('save', async function(next) {
       // Get or create Supplier model on this connection
       const Supplier = connection.models.Supplier || connection.model('Supplier', supplierSchema);
       
-      // Count existing suppliers
-      const count = await Supplier.countDocuments();
-      
-      // Generate code: SUP-001, SUP-002, etc.
-      const postfix = String(count + 1).padStart(4, '0');
-      this.code = `SUP-${postfix}`;
+      // Generate code atomically via Counter
+      this.code = await generatePrefixedDocumentNumber(connection, {
+        counterId: 'supplier-code',
+        Model: Supplier,
+        field: 'code',
+        prefix: 'SUP-',
+        padLength: 4,
+      });
       
       console.log(`Auto-generated supplier code: ${this.code}`);
     } catch (error) {

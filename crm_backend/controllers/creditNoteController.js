@@ -728,7 +728,8 @@ export const getAllCreditNotes = async (req, res) => {
       .populate('approvedBy', 'name email')
       .sort({ createdAt: -1 })
       .skip(skip)
-      .limit(parseInt(limit));
+      .limit(parseInt(limit))
+      .lean();
 
     const total = await CreditNote.countDocuments(filter);
     

@@ -83,7 +83,7 @@ dealerPricingScheduleSchema.index({ status: 1, effectiveDate: 1 });
 
 // Static method to apply scheduled price changes
 dealerPricingScheduleSchema.statics.applyScheduledChanges = async function() {
-  const DealerPricing = mongoose.model('DealerPricing');
+  const DealerPricing = this.db.model('DealerPricing');
   const now = new Date();
   
   try {
@@ -99,6 +99,20 @@ dealerPricingScheduleSchema.statics.applyScheduledChanges = async function() {
 
     for (const schedule of scheduledChanges) {
       try {
+        // Atomically claim the schedule so concurrent calls cannot apply it twice
+        const claimed = await this.findOneAndUpdate(
+          { _id: schedule._id, status: 'Scheduled', isActive: true },
+          {
+            $set: {
+              status: 'Applied',
+              appliedAt: now,
+              appliedBy: schedule.createdBy
+            }
+          },
+          { new: true }
+        );
+        if (!claimed) continue;
+
         // Find the current pricing record
         const pricing = await DealerPricing.findOne({
           product: schedule.product._id,
@@ -115,7 +129,7 @@ dealerPricingScheduleSchema.statics.applyScheduledChanges = async function() {
 
           // Log price change history
           try {
-            const DealerPricingHistory = mongoose.model('DealerPricingHistory');
+            const DealerPricingHistory = this.db.model('DealerPricingHistory');
             await DealerPricingHistory.logPriceChange({
               product: schedule.product._id,
               oldPrice: oldPrice,
@@ -133,19 +147,19 @@ dealerPricingScheduleSchema.statics.applyScheduledChanges = async function() {
             // Don't fail the main operation if history logging fails
           }
 
-          // Mark schedule as applied
-          schedule.status = 'Applied';
-          schedule.appliedAt = now;
-          schedule.appliedBy = schedule.createdBy;
-          await schedule.save();
-
           appliedCount++;
           console.log(`✅ Applied scheduled price change for ${schedule.product.itemName}: ₹${schedule.currentPrice} → ₹${schedule.newPrice}`);
         } else {
           // Mark as failed if no pricing record found
-          schedule.status = 'Failed';
-          schedule.notes = (schedule.notes || '') + ' | Failed: No active pricing record found';
-          await schedule.save();
+          await this.updateOne(
+            { _id: schedule._id },
+            {
+              $set: {
+                status: 'Failed',
+                notes: (schedule.notes || '') + ' | Failed: No active pricing record found'
+              }
+            }
+          );
           failedCount++;
           console.log(`❌ Failed to apply price change for ${schedule.product.itemName}: No pricing record found`);
         }

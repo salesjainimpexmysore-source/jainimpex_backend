@@ -161,6 +161,13 @@ try {
 
 dotenv.config();
 
+// Suppress verbose debug logs in production unless explicitly enabled
+if (process.env.NODE_ENV === "production" && process.env.ENABLE_DEBUG_LOGS !== "true") {
+  console.log = () => {};
+  console.debug = () => {};
+  console.info = () => {};
+}
+
 const numCPUs = cpus().length;
 
 // Disable cluster mode for free Render.com tier to avoid memory issues

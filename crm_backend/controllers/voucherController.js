@@ -10,6 +10,7 @@ import { generateVoucherNumber, getFinancialYear } from '../services/voucherNumb
 import { assertPeriodOpen, handlePeriodLockError } from '../services/periodLockService.js';
 import { postDealerReceipt, reverseDealerReceipt } from '../services/dealerReceiptService.js';
 import { reversePaymentAllocationById } from './paymentAllocationController.js';
+import { withPartyLedgerLock } from '../utils/ledgerLockService.js';
 import { recordCancel } from '../services/auditTrailService.js';
 import { 
   splitCashPayment, 
@@ -640,33 +641,33 @@ export const createContraVoucher = async (req, res) => {
     
     await voucher.save();
     
-    // Update account balances
+    // Update account balances atomically via $inc
     // Deduct from source account
     if (fromAccountType === 'Cash') {
       const cashAccount = await CashAccount.getCashAccount();
-      cashAccount.currentBalance -= totalAmount;
-      cashAccount.lastUpdated = new Date();
-      await cashAccount.save();
-    } else {
-      const bankAccount = await BankAccount.findById(fromAccountId);
-      if (bankAccount) {
-        bankAccount.currentBalance -= totalAmount;
-        await bankAccount.save();
-      }
+      await CashAccount.updateOne(
+        { _id: cashAccount._id },
+        { $inc: { currentBalance: -totalAmount }, $set: { lastUpdated: new Date() } }
+      );
+    } else if (fromAccountId) {
+      await BankAccount.updateOne(
+        { _id: fromAccountId },
+        { $inc: { currentBalance: -totalAmount }, $set: { updatedAt: new Date() } }
+      );
     }
-    
+
     // Add to destination account
     if (toAccountType === 'Cash') {
       const cashAccount = await CashAccount.getCashAccount();
-      cashAccount.currentBalance += totalAmount;
-      cashAccount.lastUpdated = new Date();
-      await cashAccount.save();
-    } else {
-      const bankAccount = await BankAccount.findById(toAccountId);
-      if (bankAccount) {
-        bankAccount.currentBalance += totalAmount;
-        await bankAccount.save();
-      }
+      await CashAccount.updateOne(
+        { _id: cashAccount._id },
+        { $inc: { currentBalance: totalAmount }, $set: { lastUpdated: new Date() } }
+      );
+    } else if (toAccountId) {
+      await BankAccount.updateOne(
+        { _id: toAccountId },
+        { $inc: { currentBalance: totalAmount }, $set: { updatedAt: new Date() } }
+      );
     }
     
     // Post journal entry for the transfer (Dr destination / Cr source)
@@ -1220,7 +1221,11 @@ const updateAccountBalance = async (
   const { BankAccount, CashAccount } = getModels(dbConnection);
   // Ensure amount is a number (req.body values arrive as strings)
   const numAmount = parseFloat(amount) || 0;
-  
+  const delta = voucherType === 'Receipt' ? numAmount : voucherType === 'Payment' ? -numAmount : 0;
+  if (delta === 0) return;
+
+  const sessionOpts = session ? { session } : {};
+
   if (transactionMode === 'Cash') {
     let cashQuery = CashAccount.findOne();
     if (session) cashQuery = cashQuery.session(session);
@@ -1231,31 +1236,23 @@ const updateAccountBalance = async (
         openingBalance: 0,
         currentBalance: 0
       });
+      await cashAccount.save(sessionOpts);
     }
-    if (voucherType === 'Receipt') {
-      cashAccount.currentBalance = (cashAccount.currentBalance || 0) + numAmount;
-    } else if (voucherType === 'Payment') {
-      cashAccount.currentBalance = (cashAccount.currentBalance || 0) - numAmount;
-    }
-    cashAccount.lastUpdated = new Date();
-    await cashAccount.save({ session });
+    await CashAccount.updateOne(
+      { _id: cashAccount._id },
+      { $inc: { currentBalance: delta }, $set: { lastUpdated: new Date() } },
+      sessionOpts
+    );
   } else if (
     // All non-cash modes (Bank, Cheque, UPI, NEFT, RTGS, Card, Internal) go to/from the bank account
     ['Bank', 'Cheque', 'UPI', 'NEFT', 'RTGS', 'Card', 'Internal'].includes(transactionMode) &&
     bankAccountId
   ) {
-    let bankQuery = BankAccount.findById(bankAccountId);
-    if (session) bankQuery = bankQuery.session(session);
-    const bankAccount = await bankQuery;
-    if (bankAccount) {
-      if (voucherType === 'Receipt') {
-        bankAccount.currentBalance = (bankAccount.currentBalance || 0) + numAmount;
-      } else if (voucherType === 'Payment') {
-        bankAccount.currentBalance = (bankAccount.currentBalance || 0) - numAmount;
-      }
-      bankAccount.updatedAt = new Date();
-      await bankAccount.save({ session });
-    }
+    await BankAccount.updateOne(
+      { _id: bankAccountId },
+      { $inc: { currentBalance: delta }, $set: { updatedAt: new Date() } },
+      sessionOpts
+    );
   }
 };
 
@@ -1294,77 +1291,79 @@ const createDealerLedgerEntry = async (voucher, userId, dbConnection) => {
     }
     
     console.log(`📝 Creating dealer ledger entry for voucher: ${voucher.voucherNumber}`);
-    
-    // Get last ledger entry for running balance
-    const lastEntry = await DealerLedger.findOne({ dealer: voucher.partyId })
-      .sort({ entryDate: -1, createdAt: -1 });
-    
-    const previousBalance = lastEntry ? lastEntry.runningBalance : 0;
-    
-    // Determine transaction type and amounts based on voucher type
-    let transactionType, debitAmount, creditAmount, runningBalance, description;
-    
-    if (voucher.voucherType === 'Receipt') {
-      // Receipt = Payment received from dealer = Credit (reduces outstanding)
-      transactionType = 'Payment'; // Fixed: DealerLedger uses "Payment" not "Receipt"
-      debitAmount = 0;
-      creditAmount = voucher.totalAmount;
-      runningBalance = previousBalance - voucher.totalAmount; // Reduces dealer's debt
-      description = `Payment Received - ${voucher.voucherNumber}`;
-      if (voucher.transactionMode) {
-        description += ` (${voucher.transactionMode})`;
+
+    await withPartyLedgerLock(dbConnection, 'DEALER', voucher.partyId, async () => {
+      // Get last ledger entry for running balance
+      const lastEntry = await DealerLedger.findOne({ dealer: voucher.partyId })
+        .sort({ entryDate: -1, createdAt: -1 });
+      
+      const previousBalance = lastEntry ? lastEntry.runningBalance : 0;
+      
+      // Determine transaction type and amounts based on voucher type
+      let transactionType, debitAmount, creditAmount, runningBalance, description;
+      
+      if (voucher.voucherType === 'Receipt') {
+        // Receipt = Payment received from dealer = Credit (reduces outstanding)
+        transactionType = 'Payment'; // Fixed: DealerLedger uses "Payment" not "Receipt"
+        debitAmount = 0;
+        creditAmount = voucher.totalAmount;
+        runningBalance = previousBalance - voucher.totalAmount; // Reduces dealer's debt
+        description = `Payment Received - ${voucher.voucherNumber}`;
+        if (voucher.transactionMode) {
+          description += ` (${voucher.transactionMode})`;
+        }
+      } else if (voucher.voucherType === 'Payment') {
+        // Payment = Payment made to dealer = Debit (increases outstanding - rare case)
+        transactionType = 'Payment';
+        debitAmount = voucher.totalAmount;
+        creditAmount = 0;
+        runningBalance = previousBalance + voucher.totalAmount;
+        description = `Payment Made - ${voucher.voucherNumber}`;
+        if (voucher.transactionMode) {
+          description += ` (${voucher.transactionMode})`;
+        }
+      } else {
+        console.log('Skipping ledger entry - unsupported voucher type:', voucher.voucherType);
+        return;
       }
-    } else if (voucher.voucherType === 'Payment') {
-      // Payment = Payment made to dealer = Debit (increases outstanding - rare case)
-      transactionType = 'Payment';
-      debitAmount = voucher.totalAmount;
-      creditAmount = 0;
-      runningBalance = previousBalance + voucher.totalAmount;
-      description = `Payment Made - ${voucher.voucherNumber}`;
-      if (voucher.transactionMode) {
-        description += ` (${voucher.transactionMode})`;
+      
+      // Map transaction mode to payment method enum
+      let paymentMethod = voucher.transactionMode;
+      if (paymentMethod === 'Bank' || paymentMethod === 'NEFT' || paymentMethod === 'RTGS') {
+        paymentMethod = 'Bank Transfer';
       }
-    } else {
-      console.log('Skipping ledger entry - unsupported voucher type:', voucher.voucherType);
-      return;
-    }
-    
-    // Map transaction mode to payment method enum
-    let paymentMethod = voucher.transactionMode;
-    if (paymentMethod === 'Bank' || paymentMethod === 'NEFT' || paymentMethod === 'RTGS') {
-      paymentMethod = 'Bank Transfer';
-    }
-    // Valid values: "Cash", "Cheque", "UPI", "Bank Transfer", "Credit Note", "Adjustment"
-    
-    // Create ledger entry
-    const ledgerEntry = new DealerLedger({
-      dealer: voucher.partyId,
-      dealerName: voucher.partyName,
-      entryDate: voucher.voucherDate,
-      transactionType,
-      referenceType: 'Voucher',
-      referenceId: voucher._id,
-      referenceNumber: voucher.voucherNumber,
-      debitAmount,
-      creditAmount,
-      paymentReceived: creditAmount, // For payment received
-      runningBalance,
-      description,
-      remarks: voucher.narration || '',
-      paymentMethod,
-      chequeDetails: voucher.chequeNumber ? {
-        chequeNo: voucher.chequeNumber,
-        chequeDate: voucher.chequeDate,
-        status: voucher.chequeStatus || 'Pending'
-      } : undefined,
-      upiDetails: voucher.upiTransactionId ? {
-        transactionId: voucher.upiTransactionId
-      } : undefined,
-      createdBy: userId
+      // Valid values: "Cash", "Cheque", "UPI", "Bank Transfer", "Credit Note", "Adjustment"
+      
+      // Create ledger entry
+      const ledgerEntry = new DealerLedger({
+        dealer: voucher.partyId,
+        dealerName: voucher.partyName,
+        entryDate: voucher.voucherDate,
+        transactionType,
+        referenceType: 'Voucher',
+        referenceId: voucher._id,
+        referenceNumber: voucher.voucherNumber,
+        debitAmount,
+        creditAmount,
+        paymentReceived: creditAmount, // For payment received
+        runningBalance,
+        description,
+        remarks: voucher.narration || '',
+        paymentMethod,
+        chequeDetails: voucher.chequeNumber ? {
+          chequeNo: voucher.chequeNumber,
+          chequeDate: voucher.chequeDate,
+          status: voucher.chequeStatus || 'Pending'
+        } : undefined,
+        upiDetails: voucher.upiTransactionId ? {
+          transactionId: voucher.upiTransactionId
+        } : undefined,
+        createdBy: userId
+      });
+      
+      await ledgerEntry.save();
+      console.log(`✅ Dealer ledger entry created: ${ledgerEntry._id}`);
     });
-    
-    await ledgerEntry.save();
-    console.log(`✅ Dealer ledger entry created: ${ledgerEntry._id}`);
     
   } catch (error) {
     console.error('❌ Error creating dealer ledger entry:', error);
@@ -1393,67 +1392,69 @@ const createSupplierLedgerEntry = async (voucher, userId, dbConnection) => {
 
     console.log(`📝 Creating supplier ledger entry for voucher: ${voucher.voucherNumber}`);
 
-    // Get last ledger entry for running balance
-    const lastEntry = await SupplierLedger.findOne({ supplier: voucher.partyId })
-      .sort({ entryDate: -1, createdAt: -1 });
-    const previousBalance = lastEntry ? lastEntry.runningBalance : 0;
+    await withPartyLedgerLock(dbConnection, 'SUPPLIER', voucher.partyId, async () => {
+      // Get last ledger entry for running balance
+      const lastEntry = await SupplierLedger.findOne({ supplier: voucher.partyId })
+        .sort({ entryDate: -1, createdAt: -1 });
+      const previousBalance = lastEntry ? lastEntry.runningBalance : 0;
 
-    let debitAmount = 0;
-    let creditAmount = 0;
-    let description;
+      let debitAmount = 0;
+      let creditAmount = 0;
+      let description;
 
-    if (voucher.voucherType === 'Payment') {
-      // Payment made to supplier → reduces what we owe
-      creditAmount = voucher.totalAmount;
-      description = `Payment Made - ${voucher.voucherNumber}`;
-    } else if (voucher.voucherType === 'Receipt') {
-      // Money received from supplier (refund / advance settlement)
-      debitAmount = voucher.totalAmount;
-      description = `Payment Received - ${voucher.voucherNumber}`;
-    } else {
-      return; // Contra / other types do not touch supplier ledger
-    }
-    if (voucher.transactionMode) {
-      description += ` (${voucher.transactionMode})`;
-    }
+      if (voucher.voucherType === 'Payment') {
+        // Payment made to supplier → reduces what we owe
+        creditAmount = voucher.totalAmount;
+        description = `Payment Made - ${voucher.voucherNumber}`;
+      } else if (voucher.voucherType === 'Receipt') {
+        // Money received from supplier (refund / advance settlement)
+        debitAmount = voucher.totalAmount;
+        description = `Payment Received - ${voucher.voucherNumber}`;
+      } else {
+        return; // Contra / other types do not touch supplier ledger
+      }
+      if (voucher.transactionMode) {
+        description += ` (${voucher.transactionMode})`;
+      }
 
-    const runningBalance = previousBalance + debitAmount - creditAmount;
+      const runningBalance = previousBalance + debitAmount - creditAmount;
 
-    // Map transaction mode to SupplierLedger payment method enum
-    // Valid: "Cash", "Cheque", "UPI", "Bank Transfer", "Debit Note", "Adjustment"
-    let paymentMethod = voucher.transactionMode;
-    if (['Bank', 'NEFT', 'RTGS'].includes(paymentMethod)) {
-      paymentMethod = 'Bank Transfer';
-    }
-    if (!['Cash', 'Cheque', 'UPI', 'Bank Transfer'].includes(paymentMethod)) {
-      paymentMethod = 'Bank Transfer';
-    }
+      // Map transaction mode to SupplierLedger payment method enum
+      // Valid: "Cash", "Cheque", "UPI", "Bank Transfer", "Debit Note", "Adjustment"
+      let paymentMethod = voucher.transactionMode;
+      if (['Bank', 'NEFT', 'RTGS'].includes(paymentMethod)) {
+        paymentMethod = 'Bank Transfer';
+      }
+      if (!['Cash', 'Cheque', 'UPI', 'Bank Transfer'].includes(paymentMethod)) {
+        paymentMethod = 'Bank Transfer';
+      }
 
-    const ledgerEntry = new SupplierLedger({
-      supplier: voucher.partyId,
-      supplierName: voucher.partyName,
-      entryDate: voucher.voucherDate,
-      transactionType: 'Payment',
-      paymentMade: creditAmount,
-      paymentMethod,
-      debitAmount,
-      creditAmount,
-      runningBalance,
-      description,
-      remarks: voucher.narration || '',
-      chequeDetails: voucher.chequeNumber ? {
-        chequeNo: voucher.chequeNumber,
-        chequeDate: voucher.chequeDate,
-        status: voucher.chequeStatus || 'Pending'
-      } : undefined,
-      upiDetails: voucher.upiTransactionId ? {
-        transactionId: voucher.upiTransactionId
-      } : undefined,
-      createdBy: userId
+      const ledgerEntry = new SupplierLedger({
+        supplier: voucher.partyId,
+        supplierName: voucher.partyName,
+        entryDate: voucher.voucherDate,
+        transactionType: 'Payment',
+        paymentMade: creditAmount,
+        paymentMethod,
+        debitAmount,
+        creditAmount,
+        runningBalance,
+        description,
+        remarks: voucher.narration || '',
+        chequeDetails: voucher.chequeNumber ? {
+          chequeNo: voucher.chequeNumber,
+          chequeDate: voucher.chequeDate,
+          status: voucher.chequeStatus || 'Pending'
+        } : undefined,
+        upiDetails: voucher.upiTransactionId ? {
+          transactionId: voucher.upiTransactionId
+        } : undefined,
+        createdBy: userId
+      });
+
+      await ledgerEntry.save();
+      console.log(`✅ Supplier ledger entry created: ${ledgerEntry._id}`);
     });
-
-    await ledgerEntry.save();
-    console.log(`✅ Supplier ledger entry created: ${ledgerEntry._id}`);
 
   } catch (error) {
     console.error('❌ Error creating supplier ledger entry:', error);

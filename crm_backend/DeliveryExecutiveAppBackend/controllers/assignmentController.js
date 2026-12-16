@@ -326,63 +326,84 @@ export const assignOrders = async (req, res) => {
       });
     }
 
-    // Create assignments with corrected addresses if provided
-    const assignments = await Promise.all(
-      orders.map(async (order, index) => {
-        // Get corrected address for this order if provided
-        const correctedAddress = correctedAddresses?.[order._id.toString()] || {};
-        const dealer = order.dealer || {};
-
-        const assignment = new DeliveryAssignment({
-          deliveryExecutive: executiveId,
-          salesOrder: order._id,
-          dealer: order.dealer,
-          scheduledDate: scheduledDate ? new Date(scheduledDate) : new Date(),
-          deliverySequence: index + 1,
-          status: 'assigned',
-          assignedBy: req.user.userId || req.user._id,
-          notes: correctedAddress.address 
-            ? `Corrected address: ${correctedAddress.address}${correctedAddress.city ? ', ' + correctedAddress.city : ''}${correctedAddress.pinCode ? ' - ' + correctedAddress.pinCode : ''}`
-            : undefined
-        });
-
-        // Store delivery location with coordinates
-        // Priority: 1. Corrected address from web form, 2. SalesOrder delivery address
-        const hasCorrectAddress = correctedAddress.address || correctedAddress.latitude || correctedAddress.longitude;
-        const hasSalesOrderCoords = order.deliveryLatitude || order.deliveryLongitude;
-        
-        if (hasCorrectAddress || hasSalesOrderCoords || order.deliveryAddress) {
-          assignment.deliveryLocation = {
-            address: correctedAddress.address || order.deliveryAddress || dealer.address || '',
-            latitude: correctedAddress.latitude 
-              ? parseFloat(correctedAddress.latitude) 
-              : (order.deliveryLatitude ? parseFloat(order.deliveryLatitude) : null),
-            longitude: correctedAddress.longitude 
-              ? parseFloat(correctedAddress.longitude) 
-              : (order.deliveryLongitude ? parseFloat(order.deliveryLongitude) : null)
-          };
-          
-          console.log(`📍 Set delivery location for order ${order.orderNumber}:`, {
-            address: assignment.deliveryLocation.address,
-            latitude: assignment.deliveryLocation.latitude,
-            longitude: assignment.deliveryLocation.longitude
-          });
+    // Atomically claim all Confirmed orders -> Processing so two concurrent admins cannot assign the same order
+    const claimedOrderIds = [];
+    for (const order of orders) {
+      const claimed = await SalesOrder.findOneAndUpdate(
+        { _id: order._id, status: 'Confirmed' },
+        { $set: { status: 'Processing' } },
+        { new: true }
+      );
+      if (!claimed) {
+        if (claimedOrderIds.length > 0) {
+          await SalesOrder.updateMany(
+            { _id: { $in: claimedOrderIds } },
+            { $set: { status: 'Confirmed' } }
+          );
         }
-
-        // Generate OTP for delivery verification
-        assignment.generateDeliveryOTP();
-
-        await assignment.save();
-        
-        // Update SalesOrder status to "Processing" when assigned to delivery executive
-        await SalesOrder.findByIdAndUpdate(order._id, {
-          status: 'Processing'
+        return res.status(409).json({
+          success: false,
+          message: `Order ${order.orderNumber} was already assigned or modified by another user.`
         });
-        console.log(`✅ Updated SalesOrder ${order.orderNumber} status to "Processing" after assignment`);
-        
-        return assignment;
-      })
-    );
+      }
+      claimedOrderIds.push(order._id);
+    }
+
+    // Create assignments with corrected addresses if provided
+    let assignments;
+    try {
+      assignments = await Promise.all(
+        orders.map(async (order, index) => {
+          // Get corrected address for this order if provided
+          const correctedAddress = correctedAddresses?.[order._id.toString()] || {};
+          const dealer = order.dealer || {};
+
+          const assignment = new DeliveryAssignment({
+            deliveryExecutive: executiveId,
+            salesOrder: order._id,
+            dealer: order.dealer,
+            scheduledDate: scheduledDate ? new Date(scheduledDate) : new Date(),
+            deliverySequence: index + 1,
+            status: 'assigned',
+            assignedBy: req.user.userId || req.user._id,
+            notes: correctedAddress.address 
+              ? `Corrected address: ${correctedAddress.address}${correctedAddress.city ? ', ' + correctedAddress.city : ''}${correctedAddress.pinCode ? ' - ' + correctedAddress.pinCode : ''}`
+              : undefined
+          });
+
+          // Store delivery location with coordinates
+          // Priority: 1. Corrected address from web form, 2. SalesOrder delivery address
+          const hasCorrectAddress = correctedAddress.address || correctedAddress.latitude || correctedAddress.longitude;
+          const hasSalesOrderCoords = order.deliveryLatitude || order.deliveryLongitude;
+          
+          if (hasCorrectAddress || hasSalesOrderCoords || order.deliveryAddress) {
+            assignment.deliveryLocation = {
+              address: correctedAddress.address || order.deliveryAddress || dealer.address || '',
+              latitude: correctedAddress.latitude 
+                ? parseFloat(correctedAddress.latitude) 
+                : (order.deliveryLatitude ? parseFloat(order.deliveryLatitude) : null),
+              longitude: correctedAddress.longitude 
+                ? parseFloat(correctedAddress.longitude) 
+                : (order.deliveryLongitude ? parseFloat(order.deliveryLongitude) : null)
+            };
+          }
+
+          // Generate OTP for delivery verification
+          assignment.generateDeliveryOTP();
+
+          await assignment.save();
+          return assignment;
+        })
+      );
+    } catch (assignErr) {
+      if (claimedOrderIds.length > 0) {
+        await SalesOrder.updateMany(
+          { _id: { $in: claimedOrderIds } },
+          { $set: { status: 'Confirmed' } }
+        );
+      }
+      throw assignErr;
+    }
 
     // Create notification for delivery executive
     try {

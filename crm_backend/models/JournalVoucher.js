@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import { LEDGER_GROUPS } from '../config/accountGroups.js';
+import { generatePrefixedDocumentNumber } from '../utils/documentNumberService.js';
 
 const journalEntryLineSchema = new mongoose.Schema({
   accountId: { type: mongoose.Schema.Types.ObjectId, ref: 'AccountMaster' },
@@ -59,14 +60,17 @@ const journalVoucherSchema = new mongoose.Schema({
   createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true }
 }, { timestamps: true });
 
-// Auto-generate voucher number
+// Auto-generate voucher number atomically via Counter
 journalVoucherSchema.pre('save', async function (next) {
   if (!this.voucherNumber) {
     const year = new Date().getFullYear();
-    // Use this.constructor so the count comes from the CURRENT company database
-    // (not the default mongoose connection — otherwise numbers collide/duplicate).
-    const count = await this.constructor.countDocuments();
-    this.voucherNumber = `JV-${year}-${String(count + 1).padStart(4, '0')}`;
+    this.voucherNumber = await generatePrefixedDocumentNumber(this.db, {
+      counterId: `journal-voucher-${year}`,
+      Model: this.constructor,
+      field: 'voucherNumber',
+      prefix: `JV-${year}-`,
+      padLength: 4,
+    });
   }
   next();
 });

@@ -1,11 +1,39 @@
 const objectIdString = (value) => value?._id?.toString?.() || value?.toString?.() || '';
 
+// 60-second per-company cache + in-flight coalescing for heavy Dashboard snapshots
+const SNAPSHOT_TTL_MS = 60 * 1000;
+const snapshotCache = new Map();
+const snapshotInFlight = new Map();
+
+const getCachedSnapshot = async (cacheKey, computeFn) => {
+  const cached = snapshotCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.value;
+  }
+  if (snapshotInFlight.has(cacheKey)) {
+    return snapshotInFlight.get(cacheKey);
+  }
+  const promise = Promise.resolve()
+    .then(computeFn)
+    .then((value) => {
+      snapshotCache.set(cacheKey, { value, expiresAt: Date.now() + SNAPSHOT_TTL_MS });
+      return value;
+    })
+    .finally(() => {
+      snapshotInFlight.delete(cacheKey);
+    });
+  snapshotInFlight.set(cacheKey, promise);
+  return promise;
+};
+
 /**
  * Build one canonical low-stock row per active product.
  * Product thresholds are company-wide, so current stock is the sum of the
  * latest StockMovement balance from each warehouse.
  */
 export const getLowStockSnapshot = async ({ Product, StockMovement, Warehouse }) => {
+  const dbName = Product?.db?.name || 'default';
+  return getCachedSnapshot(`low-stock:${dbName}`, async () => {
   const products = await Product.find(
     { status: 'active', minStockLevel: { $gt: 0 } },
     { _id: 1, itemName: 1, productCode: 1, minStockLevel: 1 }
@@ -98,6 +126,7 @@ export const getLowStockSnapshot = async ({ Product, StockMovement, Warehouse })
       )
       || objectIdString(left.productId).localeCompare(objectIdString(right.productId))
     ));
+  });
 };
 
 export default getLowStockSnapshot;
@@ -119,6 +148,10 @@ export const getInventoryRiskSnapshot = async ({
   deadStockDays = 180,
   limit = 8
 }) => {
+  const dbName = Product?.db?.name || 'default';
+  const dayKey = new Date(asOfDate).toISOString().slice(0, 10);
+  const cacheKey = `inventory-risk:${dbName}:${dayKey}:${nonMovingDays}:${deadStockDays}:${limit}`;
+  return getCachedSnapshot(cacheKey, async () => {
   const products = await Product.find(
     { status: 'active' },
     { _id: 1, itemName: 1, productCode: 1, minStockLevel: 1, unit: 1 }
@@ -355,4 +388,5 @@ export const getInventoryRiskSnapshot = async ({
     ],
     topRiskItems
   };
+  });
 };

@@ -15,13 +15,13 @@ const router = express.Router();
 // All routes are protected
 router.use(protect);
 
-// Conversation routes (for web interface)
-router.get('/conversations', logActivity("Chat", "Viewed conversations list", "READ"), getConversations);
-router.get('/conversations/:id', logActivity("Chat", "Viewed conversation details", "READ"), getConversation);
+// Conversation routes (for web interface) - avoid ActivityLog writes on high-frequency GET polls
+router.get('/conversations', getConversations);
+router.get('/conversations/:id', getConversation);
 router.patch('/conversations/:id/resolve', logActivity("Chat", "Marked conversation as resolved", "UPDATE"), markResolved);
 
 // Message routes
-router.get('/conversations/:id/messages', logActivity("Chat", "Viewed conversation messages", "READ"), getMessages);
+router.get('/conversations/:id/messages', getMessages);
 router.post('/conversations/:id/messages', logActivity("Chat", "Sent message", "CREATE"), sendMessage);
 
 // Credit note creation from conversation

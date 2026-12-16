@@ -3,6 +3,8 @@ import { supplierLedgerSchema } from "../models/SupplierLedger.js";
 import { supplierInvoiceSchema } from "../models/SupplierInvoice.js";
 import { supplierSchema } from "../models/Supplier.js";
 import { assertPeriodOpen, handlePeriodLockError } from "../services/periodLockService.js";
+import { generatePrefixedDocumentNumber } from "../utils/documentNumberService.js";
+import { withPartyLedgerLock } from "../utils/ledgerLockService.js";
 import mongoose from "mongoose";
 
 const getModels = (dbConnection) => {
@@ -257,23 +259,17 @@ export const createSupplierPayment = async (req, res) => {
       };
     }
 
-    // Generate payment number if not provided
+    // Generate payment number atomically via Counter if not provided
     if (!paymentData.paymentNumber) {
       const today = new Date();
       const dateStr = today.toISOString().split('T')[0].replace(/-/g, '');
-      
-      // Find the last payment of today
-      const lastPayment = await SupplierPayment.findOne({
-        paymentNumber: { $regex: `^SP-${dateStr}-` }
-      }).sort({ paymentNumber: -1 });
-      
-      let sequence = 1;
-      if (lastPayment) {
-        const lastSequence = parseInt(lastPayment.paymentNumber.split('-')[2]);
-        sequence = lastSequence + 1;
-      }
-      
-      paymentData.paymentNumber = `SP-${dateStr}-${sequence.toString().padStart(3, '0')}`;
+      paymentData.paymentNumber = await generatePrefixedDocumentNumber(req.dbConnection, {
+        counterId: `supplier-payment-${dateStr}`,
+        Model: SupplierPayment,
+        field: 'paymentNumber',
+        prefix: `SP-${dateStr}-`,
+        padLength: 3,
+      });
     }
 
     console.log("Creating payment with data:", paymentData);
@@ -311,80 +307,103 @@ export const updateSupplierPaymentStatus = async (req, res) => {
     const { status, rejectionReason } = req.body;
     const paymentId = req.params.id;
 
-    const payment = await SupplierPayment.findById(paymentId);
-    if (!payment) {
+    if (!["Approved", "Rejected"].includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid status. Must be Approved or Rejected"
+      });
+    }
+
+    const existingPayment = await SupplierPayment.findById(paymentId);
+    if (!existingPayment) {
       return res.status(404).json({
         success: false,
         message: "Payment not found"
       });
     }
 
-    // Update payment status
-    payment.status = status;
-    
+    const updateFields = { status };
     if (status === "Approved") {
-      payment.approvedBy = req.user._id;
-      payment.approvedAt = new Date();
-      
-      // Update invoice payment status
-      const invoice = await SupplierInvoice.findById(payment.supplierInvoice);
+      updateFields.approvedBy = req.user._id;
+      updateFields.approvedAt = new Date();
+    } else {
+      updateFields.rejectedBy = req.user._id;
+      updateFields.rejectedAt = new Date();
+      updateFields.rejectionReason = rejectionReason || "";
+    }
+
+    // Atomically claim the Pending/Draft -> Approved/Rejected transition
+    const payment = await SupplierPayment.findOneAndUpdate(
+      { _id: paymentId, status: { $in: ["Pending", "Draft"] } },
+      { $set: updateFields },
+      { new: true }
+    );
+
+    if (!payment) {
+      return res.status(409).json({
+        success: false,
+        message: `Payment is already ${existingPayment.status.toLowerCase()} or processed by another user.`
+      });
+    }
+
+    if (status === "Approved") {
+      // Atomically increment invoice paidAmount and update paymentStatus
+      const invoice = await SupplierInvoice.findOneAndUpdate(
+        { _id: payment.supplierInvoice },
+        { $inc: { paidAmount: payment.paymentAmount } },
+        { new: true }
+      ).populate("supplier", "name code");
+
       if (invoice) {
-        const newPaidAmount = (invoice.paidAmount || 0) + payment.paymentAmount;
-        invoice.paidAmount = newPaidAmount;
-        
-        // Update payment status based on remaining amount
-        const invoiceTotal = invoice.supplierBilledTotal || invoice.totalAmount;
-        if (newPaidAmount >= invoiceTotal) {
-          invoice.paymentStatus = "Paid";
-        } else {
-          invoice.paymentStatus = "Partial";
-        }
-        
-        await invoice.save();
-        
-        // Create supplier ledger entry for the payment
-        try {
-          // Get the last entry for this supplier to calculate running balance
-          const lastEntry = await SupplierLedger.findOne(
-            { supplier: payment.supplier },
-            {},
-            { sort: { 'createdAt': -1 } }
+        const invoiceTotal = invoice.supplierBilledTotal || invoice.totalAmount || 0;
+        const nextPayStatus = (invoice.paidAmount || 0) >= invoiceTotal ? "Paid" : "Partial";
+        if (invoice.paymentStatus !== nextPayStatus) {
+          await SupplierInvoice.updateOne(
+            { _id: invoice._id },
+            { $set: { paymentStatus: nextPayStatus } }
           );
-          
-          let previousBalance = 0;
-          if (lastEntry) {
-            previousBalance = lastEntry.runningBalance;
-          }
-          
-          const ledgerEntry = new SupplierLedger({
-            supplier: payment.supplier,
-            supplierName: invoice.supplier.name,
-            supplierCode: invoice.supplier.code,
-            entryDate: payment.paymentDate,
-            transactionType: "Payment",
-            invoice: payment.supplierInvoice,
-            invoiceNumber: payment.invoiceNumber,
-            invoiceValue: payment.invoiceAmount,
-            paymentMade: payment.paymentAmount,
-            paymentMethod: payment.paymentMethod,
-            chequeDetails: payment.chequeDetails,
-            upiDetails: payment.upiDetails,
-            bankTransferDetails: payment.bankTransferDetails,
-            debitAmount: 0,
-            creditAmount: payment.paymentAmount,
-            runningBalance: previousBalance - payment.paymentAmount,
-            description: `Payment ${payment.paymentNumber} for Invoice ${payment.invoiceNumber}`,
-            remarks: payment.remarks,
-            createdBy: req.user._id
+        }
+
+        // Create supplier ledger entry for the payment (serialized per supplier)
+        try {
+          await withPartyLedgerLock(req.dbConnection, 'SUPPLIER', payment.supplier, async () => {
+            const lastEntry = await SupplierLedger.findOne(
+              { supplier: payment.supplier },
+              {},
+              { sort: { 'createdAt': -1 } }
+            );
+
+            const previousBalance = lastEntry ? lastEntry.runningBalance : 0;
+
+            const ledgerEntry = new SupplierLedger({
+              supplier: payment.supplier,
+              supplierName: invoice.supplier?.name || "",
+              supplierCode: invoice.supplier?.code || "",
+              entryDate: payment.paymentDate,
+              transactionType: "Payment",
+              invoice: payment.supplierInvoice,
+              invoiceNumber: payment.invoiceNumber,
+              invoiceValue: payment.invoiceAmount,
+              paymentMade: payment.paymentAmount,
+              paymentMethod: payment.paymentMethod,
+              chequeDetails: payment.chequeDetails,
+              upiDetails: payment.upiDetails,
+              bankTransferDetails: payment.bankTransferDetails,
+              debitAmount: 0,
+              creditAmount: payment.paymentAmount,
+              runningBalance: previousBalance - payment.paymentAmount,
+              description: `Payment ${payment.paymentNumber} for Invoice ${payment.invoiceNumber}`,
+              remarks: payment.remarks,
+              createdBy: req.user._id
+            });
+
+            await ledgerEntry.save();
+            console.log(`Created supplier ledger entry for payment: ${payment.paymentNumber}`);
           });
-          
-          await ledgerEntry.save();
-          console.log(`Created supplier ledger entry for payment: ${payment.paymentNumber}`);
         } catch (ledgerError) {
           console.error("Error creating supplier ledger entry for payment:", ledgerError);
-          // Don't fail the payment approval if ledger entry fails
         }
-        
+
         // Create automatic journal entry for accounting
         try {
           const { createSupplierPaymentEntry } = await import('../services/accountingService.js');
@@ -399,16 +418,9 @@ export const updateSupplierPaymentStatus = async (req, res) => {
           await createSupplierPaymentEntry(paymentData, req.dbConnection, req.user._id);
         } catch (accountingError) {
           console.error('⚠️ Failed to create automatic journal entry (non-critical):', accountingError.message);
-          // Don't fail the payment approval if journal entry fails
         }
       }
-    } else if (status === "Rejected") {
-      payment.rejectedBy = req.user._id;
-      payment.rejectedAt = new Date();
-      payment.rejectionReason = rejectionReason || "";
     }
-
-    await payment.save();
 
     // Populate the updated payment
     const updatedPayment = await SupplierPayment.findById(paymentId)

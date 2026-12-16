@@ -3,6 +3,7 @@ import { leavePolicySchema } from '../models/LeavePolicy.js';
 import { leaveBalanceSchema } from '../models/LeaveBalance.js';
 import { employeeSchema } from '../models/Employee.js';
 import { calculateAttendanceTime } from '../utils/attendanceTime.js';
+import StockMovementService from '../services/stockMovementService.js';
 
 // IST midnight: given any date, returns the UTC instant of IST midnight for that calendar day.
 const istMidnight = (d = new Date()) => {
@@ -263,6 +264,7 @@ const attendanceLeaveTypeFor = (key) => {
 // Admin override (Point 8). For paid leave, deducts from balance; if insufficient,
 // the excess day is converted to Unpaid (LOP).
 export const markAttendanceDay = async (req, res) => {
+  let dayLease = null;
   try {
     const { Attendance, LeaveBalance, LeavePolicy } = getAlertModels(req.dbConnection);
     const { employeeId, date, action, leaveTypeKey, reason = '' } = req.body;
@@ -271,6 +273,10 @@ export const markAttendanceDay = async (req, res) => {
     }
     const day = istMidnight(new Date(date));
     const dayEnd = new Date(day.getTime() + 86400000 - 1);
+
+    dayLease = await StockMovementService.acquireStockLeases(req.dbConnection, [
+      `HRMS_DAY:${employeeId}:${day.toISOString().slice(0, 10)}`
+    ]);
 
     let att = await Attendance.findOne({ employee: employeeId, date: { $gte: day, $lte: dayEnd } });
     if (!att) att = new Attendance({ employee: employeeId, date: day, sessions: [] });
@@ -339,6 +345,11 @@ export const markAttendanceDay = async (req, res) => {
 
     res.json({ success: true, attendance: att, message: 'Day marked' });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
+  finally {
+    if (dayLease) {
+      try { await StockMovementService.releaseStockLeases(req.dbConnection, dayLease); } catch (_) {}
+    }
+  }
 };
 
 // ───────────────────────────────────────────────────────────

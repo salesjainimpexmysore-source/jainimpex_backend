@@ -109,10 +109,10 @@ const markAbsentForCompany = async (company) => {
   }
 };
 
-// Run every day at 11:59 PM to mark absent across all companies
+// Run every day at 11:59 PM IST to mark absent across all companies
 cron.schedule("59 23 * * *", async () => {
   const companies = getValidCompanies();
   for (const company of companies) {
     await markAbsentForCompany(company);
   }
-});
+}, { timezone: "Asia/Kolkata" });

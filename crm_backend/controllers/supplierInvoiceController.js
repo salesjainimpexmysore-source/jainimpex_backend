@@ -11,6 +11,9 @@ import { normalizeServiceCharges } from "../utils/serviceChargeUtils.js";
 import { serviceChargeMasterSchema } from "../models/ServiceChargeMaster.js";
 import schemeService from "../services/schemeService.js";
 import { syncDealerPricingFromSupplierInvoice } from "../utils/dealerPricingSync.js";
+import { generatePrefixedDocumentNumber } from "../utils/documentNumberService.js";
+import { withPartyLedgerLock } from "../utils/ledgerLockService.js";
+import StockMovementService from "../services/stockMovementService.js";
 import mongoose from "mongoose";
 
 import {
@@ -64,49 +67,52 @@ const applySupplierInvoiceApprovalEffects = async (supplierInvoice, dbConnection
   // 1. Journal entry (idempotent via postingKey)
   await createSupplierInvoiceEntry(supplierInvoice, dbConnection, userId, { session });
 
-  // 2. Supplier ledger entry (idempotent per invoice)
-  const existingEntryQuery = SupplierLedger.findOne({
-    invoice: supplierInvoice._id,
-    transactionType: "Invoice"
-  });
-  if (session) existingEntryQuery.session(session);
-  const existingEntry = await existingEntryQuery;
-
-  if (!existingEntry) {
-    const supplierId = supplierInvoice.supplier?._id || supplierInvoice.supplier;
-    const supplierQuery = Supplier.findById(supplierId);
-    if (session) supplierQuery.session(session);
-    const supplier = await supplierQuery;
-
-    const ledgerAmount = Number(supplierInvoice.supplierBilledTotal || supplierInvoice.totalAmount || 0);
-    const lastEntryQuery = SupplierLedger.findOne(
-      { supplier: supplierId },
-      {},
-      { sort: { createdAt: -1 } }
-    );
-    if (session) lastEntryQuery.session(session);
-    const lastEntry = await lastEntryQuery;
-    const previousBalance = lastEntry ? lastEntry.runningBalance : 0;
-
-    const ledgerEntry = new SupplierLedger({
-      supplier: supplierId,
-      supplierName: supplier?.name || supplierInvoice.supplierName,
-      supplierCode: supplier?.code || supplierInvoice.supplierCode,
-      entryDate: supplierInvoice.invoiceDate || new Date(),
-      transactionType: "Invoice",
+  // 2. Supplier ledger entry (idempotent per invoice, serialized per supplier)
+  const supplierIdForLock = supplierInvoice.supplier?._id || supplierInvoice.supplier;
+  await withPartyLedgerLock(dbConnection, 'SUPPLIER', supplierIdForLock, async () => {
+    const existingEntryQuery = SupplierLedger.findOne({
       invoice: supplierInvoice._id,
-      invoiceNumber: supplierInvoice.invoiceNumber,
-      invoiceValue: ledgerAmount,
-      debitAmount: ledgerAmount,
-      creditAmount: 0,
-      runningBalance: previousBalance + ledgerAmount,
-      description: `Purchase Invoice ${supplierInvoice.invoiceNumber} approved`,
-      creditDays: supplierInvoice.creditDays || 0,
-      dueDate: supplierInvoice.dueDate,
-      createdBy: userId
+      transactionType: "Invoice"
     });
-    await ledgerEntry.save(session ? { session } : undefined);
-  }
+    if (session) existingEntryQuery.session(session);
+    const existingEntry = await existingEntryQuery;
+
+    if (!existingEntry) {
+      const supplierId = supplierIdForLock;
+      const supplierQuery = Supplier.findById(supplierId);
+      if (session) supplierQuery.session(session);
+      const supplier = await supplierQuery;
+
+      const ledgerAmount = Number(supplierInvoice.supplierBilledTotal || supplierInvoice.totalAmount || 0);
+      const lastEntryQuery = SupplierLedger.findOne(
+        { supplier: supplierId },
+        {},
+        { sort: { createdAt: -1 } }
+      );
+      if (session) lastEntryQuery.session(session);
+      const lastEntry = await lastEntryQuery;
+      const previousBalance = lastEntry ? lastEntry.runningBalance : 0;
+
+      const ledgerEntry = new SupplierLedger({
+        supplier: supplierId,
+        supplierName: supplier?.name || supplierInvoice.supplierName,
+        supplierCode: supplier?.code || supplierInvoice.supplierCode,
+        entryDate: supplierInvoice.invoiceDate || new Date(),
+        transactionType: "Invoice",
+        invoice: supplierInvoice._id,
+        invoiceNumber: supplierInvoice.invoiceNumber,
+        invoiceValue: ledgerAmount,
+        debitAmount: ledgerAmount,
+        creditAmount: 0,
+        runningBalance: previousBalance + ledgerAmount,
+        description: `Purchase Invoice ${supplierInvoice.invoiceNumber} approved`,
+        creditDays: supplierInvoice.creditDays || 0,
+        dueDate: supplierInvoice.dueDate,
+        createdBy: userId
+      });
+      await ledgerEntry.save(session ? { session } : undefined);
+    }
+  });
 
   // 3. Purchase schemes (advisory)
   try {
@@ -306,6 +312,7 @@ export const getSupplierInvoice = async (req, res) => {
 // @route   POST /api/supplier-invoices
 // @access  Private
 export const createSupplierInvoice = async (req, res) => {
+  let grnInvoiceLease = null;
   try {
     const { GRN, Supplier, Product, SupplierInvoice, SupplierLedger } = getModels(req.dbConnection);
     console.log("Received request body:", req.body);
@@ -367,6 +374,11 @@ export const createSupplierInvoice = async (req, res) => {
         message: "Supplier not found"
       });
     }
+
+    // Acquire per-GRN lease so two concurrent requests cannot invoice the same GRN
+    grnInvoiceLease = await StockMovementService.acquireStockLeases(req.dbConnection, [
+      `SUPPLIER_INVOICE_GRN:${grnId}`
+    ]);
 
     // Check if an active (non-cancelled) invoice already exists for this GRN
     const existingInvoice = await SupplierInvoice.findOne({
@@ -556,9 +568,15 @@ export const createSupplierInvoice = async (req, res) => {
     const totalAmount = calculatedTotalAmount;
     const grandTotal = calculatedTotalAmount;
 
-    // Generate unique invoice number
-    const timestamp = Date.now().toString().slice(-6); // Last 6 digits of timestamp
-    const invoiceNumber = `SI-${timestamp}`;
+    // Generate unique invoice number atomically via Counter
+    const currentYear = new Date().getFullYear();
+    const invoiceNumber = await generatePrefixedDocumentNumber(req.dbConnection, {
+      counterId: `supplier-invoice-${currentYear}`,
+      Model: SupplierInvoice,
+      field: 'invoiceNumber',
+      prefix: `SI-${currentYear}-`,
+      padLength: 4,
+    });
 
     // Create supplier invoice
     console.log("Creating supplier invoice with number:", invoiceNumber);
@@ -752,6 +770,12 @@ export const createSupplierInvoice = async (req, res) => {
       message: "Error creating supplier invoice",
       error: error.message
     });
+  } finally {
+    if (grnInvoiceLease) {
+      try {
+        await StockMovementService.releaseStockLeases(req.dbConnection, grnInvoiceLease);
+      } catch (_) {}
+    }
   }
 };
 
@@ -910,6 +934,7 @@ export const updateSupplierInvoice = async (req, res) => {
         supplierInvoice.approvedBy = req.user._id;
         supplierInvoice.approvedAt = new Date();
       }
+      supplierInvoice.$where = { status: previousStatus };
     }
 
     await supplierInvoice.save();
@@ -947,6 +972,12 @@ export const updateSupplierInvoice = async (req, res) => {
       supplierInvoice: updatedInvoice
     });
   } catch (error) {
+    if (error.name === "DocumentNotFoundError" || error.name === "VersionError") {
+      return res.status(409).json({
+        success: false,
+        message: "Supplier invoice was modified by another user. Please refresh and try again."
+      });
+    }
     if (handlePeriodLockError(error, res)) return;
     console.error("Update Supplier Invoice Error:", error);
     
@@ -1018,6 +1049,7 @@ export const updateSupplierInvoiceStatus = async (req, res) => {
       supplierInvoice.paymentStatus = "Paid";
     }
 
+    supplierInvoice.$where = { status: previousStatus };
     await supplierInvoice.save();
 
     if (status === "Approved") {
@@ -1093,6 +1125,12 @@ export const updateSupplierInvoiceStatus = async (req, res) => {
       supplierInvoice: updatedInvoice
     });
   } catch (error) {
+    if (error.name === "DocumentNotFoundError" || error.name === "VersionError") {
+      return res.status(409).json({
+        success: false,
+        message: "Supplier invoice status was already updated by another user. Please refresh."
+      });
+    }
     if (handlePeriodLockError(error, res)) return;
     console.error("Update Supplier Invoice Status Error:", error);
     res.status(500).json({

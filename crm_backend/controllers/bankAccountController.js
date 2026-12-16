@@ -288,18 +288,25 @@ export const updateCashAccount = async (req, res) => {
       });
     }
     
+    const setFields = { lastUpdated: new Date() };
+    const updateOp = { $set: setFields };
     if (openingBalance !== undefined) {
-      const difference = openingBalance - cashAccount.openingBalance;
-      cashAccount.openingBalance = openingBalance;
-      cashAccount.currentBalance += difference;
+      const nextOpening = Number(openingBalance) || 0;
+      const difference = nextOpening - (cashAccount.openingBalance || 0);
+      setFields.openingBalance = nextOpening;
+      if (difference !== 0) {
+        updateOp.$inc = { currentBalance: difference };
+      }
     }
-    
     if (notes !== undefined) {
-      cashAccount.notes = notes;
+      setFields.notes = notes;
     }
-    
-    cashAccount.lastUpdated = new Date();
-    await cashAccount.save();
+
+    cashAccount = await CashAccount.findOneAndUpdate(
+      { _id: cashAccount._id },
+      updateOp,
+      { new: true }
+    );
     
     res.status(200).json({
       success: true,

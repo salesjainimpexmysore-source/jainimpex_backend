@@ -18,6 +18,7 @@ import { dealerLedgerSchema } from "../models/DealerLedger.js";
 import { schemeSchema } from "../models/Scheme.js";
 import { loadAppliedSchemeScopes, isProductCoveredBySchemes } from '../utils/schemeCoverage.js';
 import { sendPushNotification } from '../services/firebaseNotificationService.js';
+import { generatePrefixedDocumentNumber } from '../utils/documentNumberService.js';
 import {
   calculateDiscountLine,
   calculateRequiredSequentialStageRatePercentage,
@@ -720,51 +721,23 @@ const getDealerCreditOutstanding = async (
   return exposure.totalExposure;
 };
 
-// Generate unique order number
+// Generate unique order number atomically via Counter
 const generateOrderNumber = async (dbConnection, session = null) => {
   try {
     const { SalesOrder } = getModels(dbConnection);
-    const applySession = (query) => session ? query.session(session) : query;
     const currentYear = new Date().getFullYear();
     const prefix = `SO-${currentYear}-`;
 
-    // Find the highest order number for this year
-    const lastOrder = await applySession(SalesOrder.findOne({
-      orderNumber: { $regex: `^${prefix}` }
-    }).sort({ orderNumber: -1 }));
-
-    let nextNumber = 1;
-    if (lastOrder) {
-      // Extract the number from the last order
-      const lastNumber = parseInt(lastOrder.orderNumber.split('-')[2]);
-      nextNumber = lastNumber + 1;
-    }
-
-    // Probe forward for a free candidate instead of checking exactly one.
-    //
-    // This is defensive, NOT a fix for an observed collision: the previous code
-    // took max(existing)+1, which cannot already be taken. But it only ever
-    // checked ONE candidate, so the moment anything else perturbs numbering —
-    // a manual insert, a different padding width, a year boundary mid-request —
-    // it could hand back a taken number and the insert failed with E11000,
-    // surfacing to the user as a confusing "Order number already exists".
-    // Probing is cheap and removes the whole class.
-    for (let attempt = 0; attempt < 50; attempt += 1) {
-      const candidate = `${prefix}${nextNumber.toString().padStart(4, '0')}`;
-      const existingOrder = await applySession(SalesOrder.findOne({ orderNumber: candidate }));
-      if (!existingOrder) {
-        return candidate;
-      }
-      nextNumber += 1;
-    }
-
-    // Extremely unlikely: the whole 50-wide window is taken. Use a
-    // collision-resistant suffix instead of failing the order.
-    return `${prefix}${Date.now().toString().slice(-6)}`;
+    return await generatePrefixedDocumentNumber(dbConnection, {
+      counterId: `sales-order-${currentYear}`,
+      Model: SalesOrder,
+      field: 'orderNumber',
+      prefix,
+      padLength: 4,
+    });
   } catch (error) {
     if (session) throw error;
     console.error('Error generating order number:', error);
-    // Fallback to timestamp-based number
     const timestamp = Date.now().toString().slice(-6);
     return `SO-${new Date().getFullYear()}-${timestamp}`;
   }

@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { generatePrefixedDocumentNumber } from "../utils/documentNumberService.js";
 
 const supplierPaymentSchema = new mongoose.Schema({
   paymentNumber: {
@@ -149,28 +150,21 @@ const supplierPaymentSchema = new mongoose.Schema({
   timestamps: true
 });
 
-// Generate payment number before saving
+// Generate payment number before saving atomically via Counter
 supplierPaymentSchema.pre("save", async function(next) {
   if (this.isNew && !this.paymentNumber) {
     try {
       const today = new Date();
       const dateStr = today.toISOString().split('T')[0].replace(/-/g, '');
-      
-      // Find the last payment of today
-      const lastPayment = await this.constructor.findOne({
-        paymentNumber: { $regex: `^SP-${dateStr}-` }
-      }).sort({ paymentNumber: -1 });
-      
-      let sequence = 1;
-      if (lastPayment) {
-        const lastSequence = parseInt(lastPayment.paymentNumber.split('-')[2]);
-        sequence = lastSequence + 1;
-      }
-      
-      this.paymentNumber = `SP-${dateStr}-${sequence.toString().padStart(3, '0')}`;
+      this.paymentNumber = await generatePrefixedDocumentNumber(this.db, {
+        counterId: `supplier-payment-${dateStr}`,
+        Model: this.constructor,
+        field: 'paymentNumber',
+        prefix: `SP-${dateStr}-`,
+        padLength: 3,
+      });
     } catch (error) {
       console.error("Error generating payment number:", error);
-      // Fallback to timestamp-based number
       this.paymentNumber = `SP-${Date.now()}`;
     }
   }

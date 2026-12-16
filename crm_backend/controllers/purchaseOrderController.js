@@ -6,6 +6,7 @@ import { warehouseSchema } from "../models/Warehouse.js";
 import { dealerPricingSchema } from "../models/DealerPricing.js";
 import { dealerPricingHistorySchema } from "../models/DealerPricingHistory.js";
 import { PurchaseWishlistSchema } from "../models/PurchaseWishlist.js";
+import { generatePrefixedDocumentNumber } from "../utils/documentNumberService.js";
 
 // Helper function to get models for the current company database
 const getModels = (dbConnection) => {
@@ -76,7 +77,7 @@ const saveActiveDraftPurchaseOrder = async (PurchaseOrder, purchaseOrder) => {
   }
 };
 
-// Generate PO Number (retry-safe to prevent duplicate key errors)
+// Generate PO Number atomically via Counter
 const generatePONumber = async (dbConnection) => {
   const { PurchaseOrder } = getModels(dbConnection);
   const date = new Date();
@@ -85,20 +86,13 @@ const generatePONumber = async (dbConnection) => {
   const day = String(date.getDate()).padStart(2, "0");
   const datePrefix = `PO-${year}${month}${day}-`;
 
-  // Count existing POs with today's prefix to determine next sequence
-  const count = await PurchaseOrder.countDocuments({ poNumber: { $regex: `^${datePrefix}` } });
-  let nextSeq = count + 1;
-
-  // Retry loop to handle race conditions
-  for (let attempt = 0; attempt < 20; attempt++) {
-    const poNumber = `${datePrefix}${String(nextSeq).padStart(3, "0")}`;
-    const exists = await PurchaseOrder.findOne({ poNumber }).lean();
-    if (!exists) return poNumber;
-    nextSeq++;
-  }
-
-  // Fallback: timestamp to guarantee uniqueness
-  return `${datePrefix}T${Date.now().toString().slice(-5)}`;
+  return await generatePrefixedDocumentNumber(dbConnection, {
+    counterId: `purchase-order-${year}${month}${day}`,
+    Model: PurchaseOrder,
+    field: "poNumber",
+    prefix: datePrefix,
+    padLength: 3,
+  });
 };
 
 // Create Purchase Order - FIXED VERSION
@@ -172,9 +166,15 @@ export const createPurchaseOrder = async (req, res) => {
       });
     }
 
-    // Validate products exist and set default values safely
+    // Batch-validate products exist in one query instead of N+1 sequential queries
+    const requestedProductIds = [...new Set(lines.map((l) => String(l.productId)).filter(Boolean))];
+    const foundProducts = await Product.find({ _id: { $in: requestedProductIds } })
+      .select("itemName rateSlabs")
+      .lean();
+    const productById = new Map(foundProducts.map((p) => [String(p._id), p]));
+
     for (const line of lines) {
-      const product = await Product.findById(line.productId);
+      const product = productById.get(String(line.productId));
       if (!product) {
         return res.status(404).json({
           success: false,
@@ -553,9 +553,14 @@ export const updatePurchaseOrder = async (req, res) => {
 
     // Update lines if provided
     if (lines) {
-      // Validate products in lines and set default values safely
+      const requestedProductIds = [...new Set(lines.map((l) => String(l.productId)).filter(Boolean))];
+      const foundProducts = await Product.find({ _id: { $in: requestedProductIds } })
+        .select("rateSlabs")
+        .lean();
+      const productById = new Map(foundProducts.map((p) => [String(p._id), p]));
+
       for (const line of lines) {
-        const product = await Product.findById(line.productId);
+        const product = productById.get(String(line.productId));
         if (!product) {
           return res.status(404).json({
             success: false,

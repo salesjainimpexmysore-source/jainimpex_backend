@@ -22,6 +22,7 @@ import { assertPeriodOpen, handlePeriodLockError } from '../services/periodLockS
 import { recordUpdate, recordCancel } from '../services/auditTrailService.js';
 import { createDealerInvoiceEntry, reverseDealerInvoiceEntry } from '../services/accountingService.js';
 import { userHasPermission } from '../middleware/routePermissions.js';
+import { generatePrefixedDocumentNumber } from '../utils/documentNumberService.js';
 import {
   acquireDealerCreditLock,
   evaluateDealerCredit,
@@ -1007,35 +1008,20 @@ const canonicalizeInvoiceItems = async ({
   return canonicalizedItems;
 };
 
-// Generate unique invoice number
+// Generate unique invoice number atomically via Counter
 const generateInvoiceNumber = async (dbConnection) => {
   try {
     const { DealerInvoice } = getModels(dbConnection);
     const currentYear = new Date().getFullYear();
     const prefix = `INV-${currentYear}-`;
-    
-    // Find the highest invoice number for this year
-    const lastInvoice = await DealerInvoice.findOne({
-      invoiceNumber: { $regex: `^${prefix}` }
-    }).sort({ invoiceNumber: -1 });
-    
-    let nextNumber = 1;
-    if (lastInvoice) {
-      // Extract the number from the last invoice
-      const lastNumber = parseInt(lastInvoice.invoiceNumber.split('-')[2]);
-      nextNumber = lastNumber + 1;
-    }
-    
-    // Format with leading zeros (4 digits)
-    const invoiceNumber = `${prefix}${nextNumber.toString().padStart(4, '0')}`;
-    
-    // Double-check uniqueness
-    const existingInvoice = await DealerInvoice.findOne({ invoiceNumber });
-    if (existingInvoice) {
-      return `${prefix}${(nextNumber + 1).toString().padStart(4, '0')}`;
-    }
-    
-    return invoiceNumber;
+
+    return await generatePrefixedDocumentNumber(dbConnection, {
+      counterId: `dealer-invoice-${currentYear}`,
+      Model: DealerInvoice,
+      field: 'invoiceNumber',
+      prefix,
+      padLength: 4,
+    });
   } catch (error) {
     console.error('Error generating invoice number:', error);
     const timestamp = Date.now().toString().slice(-6);
@@ -2001,8 +1987,12 @@ export const createDealerInvoice = async (req, res) => {
         });
       }
 
-      // ── DUPLICATE INVOICE CHECK ──────────────────────────────────────────
-      // Block creation if a non-cancelled invoice already exists for this SO
+      // ── DUPLICATE INVOICE CHECK (locked per SalesOrder) ──────────────────
+      const soInvoiceLease = await StockMovementService.acquireStockLeases(req.dbConnection, [
+        `DEALER_INVOICE_SO:${salesOrderId}`
+      ]);
+      req._soInvoiceLease = soInvoiceLease;
+
       const existingInvoice = await DealerInvoice.findOne({
         salesOrder: salesOrderId,
         status: { $nin: ['Cancelled', 'Rejected'] },
@@ -2089,7 +2079,14 @@ export const createDealerInvoice = async (req, res) => {
 
     // Create the invoice as DRAFT
     const invoice = new DealerInvoice(invoiceData);
-    await invoice.save();
+    try {
+      await invoice.save();
+    } finally {
+      if (req._soInvoiceLease) {
+        await StockMovementService.releaseStockLeases(req.dbConnection, req._soInvoiceLease);
+        req._soInvoiceLease = null;
+      }
+    }
 
     console.log(`✅ Draft invoice created: ${invoice._id} (no invoice number yet)`);
 
@@ -2268,6 +2265,13 @@ export const createDealerInvoice = async (req, res) => {
       success: false,
       message: "Server error while creating dealer invoice"
     });
+  } finally {
+    if (req._soInvoiceLease) {
+      try {
+        await StockMovementService.releaseStockLeases(req.dbConnection, req._soInvoiceLease);
+      } catch (_) {}
+      req._soInvoiceLease = null;
+    }
   }
 };
 
