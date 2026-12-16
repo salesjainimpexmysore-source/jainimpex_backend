@@ -4,6 +4,7 @@ import { categorySchema } from '../models/Category.js';
 import { subcategorySchema } from '../models/Subcategory.js';
 import { brandSchema } from '../models/Brand.js';
 import { extendedSubcategorySchema } from '../models/ExtendedSubcategory.js';
+import { scheduleDealerPricingDiscountRefresh } from '../utils/dealerPricingSync.js';
 
 // Helper function to get models for the current company database
 const getModels = (dbConnection) => {
@@ -434,6 +435,8 @@ export const createDiscountMapping = async (req, res) => {
       .populate('extendedSubcategory2', 'name')
       .populate('createdBy', 'name email');
 
+    scheduleDealerPricingDiscountRefresh(req.dbConnection);
+
     res.status(201).json({
       success: true,
       message: 'Discount mapping created successfully',
@@ -626,6 +629,8 @@ export const updateDiscountMapping = async (req, res) => {
       message = 'Discount mapping updated successfully by Super Admin. Approval status maintained.';
     }
 
+    scheduleDealerPricingDiscountRefresh(req.dbConnection);
+
     res.json({
       success: true,
       message,
@@ -770,6 +775,8 @@ export const updateDiscountMappingStatus = async (req, res) => {
       });
     }
 
+    scheduleDealerPricingDiscountRefresh(req.dbConnection);
+
     res.json({
       success: true,
       message: `Discount mapping ${status.toLowerCase()} successfully`,
@@ -816,6 +823,8 @@ export const deleteDiscountMapping = async (req, res) => {
     }
 
     await DiscountMapping.findByIdAndDelete(req.params.id);
+
+    scheduleDealerPricingDiscountRefresh(req.dbConnection);
 
     res.json({
       success: true,
@@ -1145,7 +1154,9 @@ export const expireIndividualDiscount = async (req, res) => {
     });
     
     console.log(`✅ Manually expired discount: "${discount.discountName}" by ${req.user.name}`);
-    
+
+    scheduleDealerPricingDiscountRefresh(req.dbConnection);
+
     res.json({
       success: true,
       message: `Successfully expired discount "${discount.discountName}"`
@@ -1209,6 +1220,8 @@ export const expireAllApprovedDiscounts = async (req, res) => {
         console.log(`   - Expired: "${discount.discountName}"`);
       }
       
+      scheduleDealerPricingDiscountRefresh(req.dbConnection);
+
       res.json({
         success: true,
         message: `Successfully expired ${result.modifiedCount} approved discounts`,

@@ -10,6 +10,7 @@ import { recordUpdate, recordStatusChange } from "../services/auditTrailService.
 import { normalizeServiceCharges } from "../utils/serviceChargeUtils.js";
 import { serviceChargeMasterSchema } from "../models/ServiceChargeMaster.js";
 import schemeService from "../services/schemeService.js";
+import { syncDealerPricingFromSupplierInvoice } from "../utils/dealerPricingSync.js";
 import mongoose from "mongoose";
 
 import {
@@ -165,6 +166,13 @@ const applySupplierInvoiceApprovalEffects = async (supplierInvoice, dbConnection
     await supplierInvoice.save(session ? { session } : undefined);
   } catch (schemeError) {
     console.error("⚠️ Purchase scheme auto-apply failed (non-critical):", schemeError.message);
+  }
+
+  // 4. Sync DealerPricing purchase price from approved supplier invoice (non-critical)
+  try {
+    await syncDealerPricingFromSupplierInvoice(dbConnection, supplierInvoice, userId, { session });
+  } catch (pricingError) {
+    console.error("⚠️ DealerPricing auto-sync failed (non-critical):", pricingError.message);
   }
 };
 

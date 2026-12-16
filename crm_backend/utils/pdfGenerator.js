@@ -105,8 +105,7 @@ export const generateSalaryPDF = (salary) => {
         )
         .fontSize(8)
         .text(
-          `Paid Leave: ${salary.leaveDays || 0}  |  Absent/LOP: ${
-            salary.lopDays || 0
+          `Paid Leave: ${salary.leaveDays || 0}  |  Absent/LOP: ${salary.lopDays || 0
           }`,
           col2,
           employeeTop + 68
@@ -387,7 +386,7 @@ export const generatePDF = (data) => {
       // Data table
       if (data.data && data.data.length > 0) {
         const tableTop = (data.filters ? infoTop + 140 : infoTop + 80);
-        
+
         // Define optimal column widths for better readability
         const columnWidths = {
           'Name': 90,
@@ -402,11 +401,11 @@ export const generatePDF = (data) => {
           'Created': 80,
           'Last Login': 100
         };
-        
+
         const headers = Object.keys(data.data[0]);
         const totalWidth = Object.values(columnWidths).reduce((sum, width) => sum + width, 0);
         const startX = Math.max(30, (doc.page.width - totalWidth) / 2);
-        
+
         // Draw table headers with proper styling
         doc
           .fillColor("#1e3a8a")
@@ -416,24 +415,24 @@ export const generatePDF = (data) => {
         let currentX = startX;
         headers.forEach((header, index) => {
           const width = columnWidths[header] || 80;
-          
+
           // Draw header background
           doc.fillColor("#e3f2fd")
             .rect(currentX, tableTop, width, 18)
             .fill();
-          
+
           // Draw header border
           doc.strokeColor("#1e3a8a")
             .rect(currentX, tableTop, width, 18)
             .stroke();
-          
+
           // Draw header text
           doc.fillColor("#1e3a8a")
-            .text(header, currentX + 4, tableTop + 5, { 
+            .text(header, currentX + 4, tableTop + 5, {
               width: width - 8,
               align: 'left'
             });
-          
+
           currentX += width;
         });
 
@@ -460,7 +459,7 @@ export const generatePDF = (data) => {
           headers.forEach((header, colIndex) => {
             const width = columnWidths[header] || 80;
             let value = row[header] || '';
-            
+
             // Truncate long values to prevent wrapping
             if (header === 'Email' && value.length > 20) {
               value = value.substring(0, 17) + '...';
@@ -469,22 +468,22 @@ export const generatePDF = (data) => {
             } else if (header === 'Phone' && value.length > 12) {
               value = value.substring(0, 9) + '...';
             }
-            
+
             // Draw cell border
             doc.strokeColor("#dee2e6")
               .rect(currentX, currentY, width, 16)
               .stroke();
-            
+
             // Draw cell text
             doc.fillColor("#495057")
-              .text(String(value), currentX + 3, currentY + 4, { 
+              .text(String(value), currentX + 3, currentY + 4, {
                 width: width - 6,
                 align: 'left'
               });
-            
+
             currentX += width;
           });
-          
+
           currentY += 16;
         });
       } else {

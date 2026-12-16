@@ -442,17 +442,18 @@ dealerPricingSchema.methods.syncPurchasePriceFromInvoices = async function() {
   try {
     // Find the most recent supplier invoice containing this product
     const recentInvoice = await SupplierInvoice.findOne({
-      'items.productId': this.product,
+      $or: [{ 'items.product': this.product }, { 'items.productId': this.product }],
       status: { $in: ['Approved', 'Completed', 'Paid'] }
     })
     .sort({ invoiceDate: -1, createdAt: -1 })
-    .populate('supplierId', 'name');
+    .populate('supplier', 'name');
 
     if (recentInvoice) {
       // Find the product item in the invoice
-      const productItem = recentInvoice.items.find(item => 
-        item.productId && item.productId.toString() === this.product.toString()
-      );
+      const productItem = recentInvoice.items.find(item => {
+        const pid = item.product || item.productId;
+        return pid && pid.toString() === this.product.toString();
+      });
 
       if (productItem && productItem.unitPrice > 0) {
         // Calculate effective purchase price (after discounts applied in invoice)

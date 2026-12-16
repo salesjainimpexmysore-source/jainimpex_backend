@@ -5,6 +5,7 @@ import { brandSchema } from '../models/Brand.js';
 import { categorySchema } from '../models/Category.js';
 import { subcategorySchema } from '../models/Subcategory.js';
 import { extendedSubcategorySchema } from '../models/ExtendedSubcategory.js';
+import { scheduleDealerPricingDiscountRefresh } from '../utils/dealerPricingSync.js';
 
 // Helper function to get models for the current company database
 const getModels = (dbConnection) => {
@@ -253,6 +254,8 @@ export const createPurchaseDiscount = async (req, res) => {
       .populate('suppliers', 'name code')
       .populate('createdBy', 'name');
 
+    scheduleDealerPricingDiscountRefresh(req.dbConnection);
+
     res.status(201).json({
       success: true,
       message: 'Purchase discount mapping created successfully',
@@ -340,6 +343,8 @@ export const updatePurchaseDiscount = async (req, res) => {
       .populate('createdBy', 'name')
       .populate('updatedBy', 'name');
 
+    scheduleDealerPricingDiscountRefresh(req.dbConnection);
+
     res.json({
       success: true,
       message: 'Purchase discount mapping updated successfully',
@@ -372,6 +377,8 @@ export const deletePurchaseDiscount = async (req, res) => {
     }
 
     await PurchaseDiscountMapping.findByIdAndDelete(req.params.id);
+
+    scheduleDealerPricingDiscountRefresh(req.dbConnection);
 
     res.json({
       success: true,
@@ -522,6 +529,8 @@ export const approvePurchaseDiscount = async (req, res) => {
       .populate('createdBy', 'name')
       .populate('approvedBy', 'name')
       .populate('rejectedBy', 'name');
+
+    scheduleDealerPricingDiscountRefresh(req.dbConnection);
 
     res.json({
       success: true,

@@ -59,6 +59,7 @@ export const getProducts = async (req, res) => {
       status,
       salesType,
       productType,
+      sortBy,
       includeStock = "true",
       compact = "false",
     } = req.query;
@@ -208,10 +209,24 @@ export const getProducts = async (req, res) => {
         .populate("createdBy", "name email");
     }
 
+    const SORT_MAP = {
+      name_asc: { itemName: 1 },
+      name_desc: { itemName: -1 },
+      mrp_asc: { totalAmount: 1, itemName: 1 },
+      mrp_desc: { totalAmount: -1, itemName: 1 },
+      code_asc: { productCode: 1, itemName: 1 },
+      newest: { createdAt: -1 },
+    };
+    const sortSpec = SORT_MAP[sortBy] || { createdAt: -1 };
+
+    if (sortBy === "name_asc" || sortBy === "name_desc") {
+      productsQuery = productsQuery.collation({ locale: "en", strength: 1, alternate: "shifted" });
+    }
+
     productsQuery = productsQuery
       .limit(limit * 1)
       .skip((page - 1) * limit)
-      .sort({ createdAt: -1 });
+      .sort(sortSpec);
 
     const [products, total] = await Promise.all([
       productsQuery,
@@ -680,6 +695,66 @@ const duplicateProductResponse = (res, error) => {
 // @desc    Create product
 // @route   POST /api/products
 // @access  Private
+const syncProductToDealerPricing = async (models, product, userId = null, { forcePriceUpdate = false } = {}) => {
+  try {
+    const { DealerPricing } = models;
+    if (!DealerPricing || !product?._id) return;
+
+    const gstRate = Number(product.gst) || 0;
+    const mrpValue = Number(product.mrp) || 0;
+    const unitPriceValue = Number(product.unitPrice) || 0;
+    const slabRate = Number(product.rateSlabs?.[0]?.rate) || 0;
+
+    const baseSellingPrice =
+      unitPriceValue > 0
+        ? parseFloat(unitPriceValue.toFixed(2))
+        : mrpValue > 0
+        ? parseFloat((mrpValue / (1 + gstRate / 100)).toFixed(2))
+        : slabRate;
+
+    const existingPricing = await DealerPricing.findOne({
+      product: product._id,
+      isActive: true,
+    });
+
+    if (existingPricing) {
+      let changed = false;
+      if (forcePriceUpdate) {
+        if (mrpValue > 0 && existingPricing.mrp !== mrpValue) {
+          existingPricing.mrp = mrpValue;
+          changed = true;
+        }
+        if (baseSellingPrice > 0 && existingPricing.sellingPrice !== baseSellingPrice) {
+          existingPricing.sellingPrice = baseSellingPrice;
+          changed = true;
+        }
+      }
+      if (changed) {
+        existingPricing.updatedBy = userId || existingPricing.updatedBy;
+        await existingPricing.save();
+      }
+      return;
+    }
+
+    if (baseSellingPrice > 0 || mrpValue > 0) {
+      await DealerPricing.create({
+        product: product._id,
+        purchasePrice: 0,
+        sellingPrice: baseSellingPrice,
+        mrp: mrpValue > 0 ? mrpValue : undefined,
+        purchasePriceSource: "product_master",
+        isActive: true,
+        createdBy: userId || null,
+      });
+    }
+  } catch (syncError) {
+    console.error("DealerPricing sync warning:", syncError.message);
+  }
+};
+
+// @desc    Create new product
+// @route   POST /api/products
+// @access  Private
 export const createProduct = async (req, res) => {
   try {
     const models = getModels(req.dbConnection);
@@ -705,6 +780,7 @@ export const createProduct = async (req, res) => {
       createdBy: req.user._id,
     });
     await product.save();
+    await syncProductToDealerPricing(models, product, req.user?._id, { forcePriceUpdate: true });
 
     await product.populate([
       { path: "category", select: "name" },
@@ -786,6 +862,13 @@ export const updateProduct = async (req, res) => {
       product[field] = value;
     });
     await product.save();
+
+    const priceFieldsChanged = ["mrp", "unitPrice", "gst", "rateSlabs"].some((field) =>
+      hasOwn(updates, field)
+    );
+    await syncProductToDealerPricing(models, product, req.user?._id, {
+      forcePriceUpdate: priceFieldsChanged,
+    });
 
     await product.populate([
       { path: "category", select: "name" },
