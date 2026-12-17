@@ -150,11 +150,15 @@ export async function getPricingForProduct(product, models, dealerType = null) {
   // Build discount query — match by product hierarchy (only include non-null refs)
   const orConditions = [];
   if (product.brand?._id || product.brand)
-    orConditions.push({ targetType: 'brand',       brand:       product.brand?._id       || product.brand       });
+    orConditions.push({ targetType: 'brand',                brand:                product.brand?._id       || product.brand       });
   if (product.category?._id || product.category)
-    orConditions.push({ targetType: 'category',    category:    product.category?._id    || product.category    });
+    orConditions.push({ targetType: 'category',             category:             product.category?._id    || product.category    });
   if (product.subcategory?._id || product.subcategory)
-    orConditions.push({ targetType: 'subcategory', subcategory: product.subcategory?._id || product.subcategory });
+    orConditions.push({ targetType: 'subcategory',          subcategory:          product.subcategory?._id || product.subcategory });
+  if (product.subcategory1?._id || product.subcategory1)
+    orConditions.push({ targetType: 'extendedSubcategory1', extendedSubcategory1: product.subcategory1?._id || product.subcategory1 });
+  if (product.subcategory2?._id || product.subcategory2)
+    orConditions.push({ targetType: 'extendedSubcategory2', extendedSubcategory2: product.subcategory2?._id || product.subcategory2 });
   orConditions.push({ targetType: 'product', product: product._id });
 
   const discountQuery = {
@@ -177,36 +181,50 @@ export async function getPricingForProduct(product, models, dealerType = null) {
     }];
   }
 
-  const discountMappings = await DiscountMapping.find(discountQuery);
+  const discountMappings = await DiscountMapping.find(discountQuery).sort({ priority: -1, createdAt: -1 }).lean();
   console.log(`🏷️ Discounts for ${product.itemName}: found ${discountMappings.length}, dealerType: ${dealerType}`);
 
-  let maxDiscount = 0;
+  // Nearest-parent resolution: product > extendedSubcategory2 > extendedSubcategory1 > subcategory > category > brand
+  const pid = String(product._id || '');
+  const pExt2 = String(product.subcategory2?._id || product.subcategory2 || '');
+  const pExt1 = String(product.subcategory1?._id || product.subcategory1 || '');
+  const pSub = String(product.subcategory?._id || product.subcategory || '');
+  const pCat = String(product.category?._id || product.category || '');
+  const pBrand = String(product.brand?._id || product.brand || '');
+
+  const hierarchyChecks = [
+    (d) => d.targetType === 'product' && String(d.product) === pid,
+    (d) => pExt2 && d.targetType === 'extendedSubcategory2' && String(d.extendedSubcategory2) === pExt2,
+    (d) => pExt1 && d.targetType === 'extendedSubcategory1' && String(d.extendedSubcategory1) === pExt1,
+    (d) => pSub && d.targetType === 'subcategory' && String(d.subcategory) === pSub,
+    (d) => pCat && d.targetType === 'category' && String(d.category) === pCat,
+    (d) => pBrand && d.targetType === 'brand' && String(d.brand) === pBrand,
+  ];
+
+  let nearestMapping = null;
+  for (const check of hierarchyChecks) {
+    const found = discountMappings.find((d) => check(d) && (
+      d.discountType === 'direct' ||
+      ((d.discountType === 'level_based' || d.discountType === 'both') && Array.isArray(d.levels) && d.levels.length > 0)
+    ));
+    if (found) {
+      nearestMapping = found;
+      break;
+    }
+  }
+
   let directDiscountPct = 0;
   let appliedDiscount = null;
-
-  discountMappings.forEach(d => {
-    // Check directDiscountPercentage first
-    if ((d.discountType === 'direct' || d.discountType === 'both') && d.directDiscountPercentage > 0) {
-      if (d.directDiscountPercentage > directDiscountPct) {
-        directDiscountPct = d.directDiscountPercentage;
-        appliedDiscount = {
-          discountId:         d._id,
-          discountPercentage: d.directDiscountPercentage,
-          level:              'Direct',
-          validFrom:          d.validFrom,
-          validTo:            d.validTo,
-        };
-      }
-    }
-    // Also check level-based discounts
-    if (d.discountType === 'level_based' || d.discountType === 'both') {
-      d.levels.forEach(level => {
-        if (level.discountPercentage > maxDiscount) {
-          maxDiscount = level.discountPercentage;
-        }
-      });
-    }
-  });
+  if (nearestMapping && (nearestMapping.discountType === 'direct' || nearestMapping.discountType === 'both') && nearestMapping.directDiscountPercentage > 0) {
+    directDiscountPct = Number(nearestMapping.directDiscountPercentage);
+    appliedDiscount = {
+      discountId:         nearestMapping._id,
+      discountPercentage: directDiscountPct,
+      level:              'Direct',
+      validFrom:          nearestMapping.validFrom,
+      validTo:            nearestMapping.validTo,
+    };
+  }
 
   // For dealer app: only apply DIRECT discount automatically
   // Level-based discounts are selected manually during invoice/order creation
@@ -324,12 +342,16 @@ export const getProductsForDealer = async (req, res) => {
     const brandIds = [...new Set(products.map((p) => String(p.brand?._id || p.brand || '')).filter(Boolean))];
     const categoryIds = [...new Set(products.map((p) => String(p.category?._id || p.category || '')).filter(Boolean))];
     const subcategoryIds = [...new Set(products.map((p) => String(p.subcategory?._id || p.subcategory || '')).filter(Boolean))];
+    const ext1Ids = [...new Set(products.map((p) => String(p.subcategory1?._id || p.subcategory1 || '')).filter(Boolean))];
+    const ext2Ids = [...new Set(products.map((p) => String(p.subcategory2?._id || p.subcategory2 || '')).filter(Boolean))];
 
     const now = new Date();
     const orDiscountConds = [{ targetType: 'product', product: { $in: productIds } }];
     if (brandIds.length) orDiscountConds.push({ targetType: 'brand', brand: { $in: brandIds } });
     if (categoryIds.length) orDiscountConds.push({ targetType: 'category', category: { $in: categoryIds } });
     if (subcategoryIds.length) orDiscountConds.push({ targetType: 'subcategory', subcategory: { $in: subcategoryIds } });
+    if (ext1Ids.length) orDiscountConds.push({ targetType: 'extendedSubcategory1', extendedSubcategory1: { $in: ext1Ids } });
+    if (ext2Ids.length) orDiscountConds.push({ targetType: 'extendedSubcategory2', extendedSubcategory2: { $in: ext2Ids } });
 
     const batchDiscountQuery = {
       mappingType: 'sales',
@@ -352,7 +374,7 @@ export const getProductsForDealer = async (req, res) => {
     const [pricingDocs, discountDocs, stockAggRows] = productIds.length
       ? await Promise.all([
           DealerPricing.find({ product: { $in: productIds }, isActive: true }).lean(),
-          DiscountMapping.find(batchDiscountQuery).lean(),
+          DiscountMapping.find(batchDiscountQuery).sort({ priority: -1, createdAt: -1 }).lean(),
           StockMovement.aggregate([
             { $match: { productId: { $in: productIds } } },
             {
@@ -386,26 +408,41 @@ export const getProductsForDealer = async (req, res) => {
       const pBrand = String(product.brand?._id || product.brand || '');
       const pCat = String(product.category?._id || product.category || '');
       const pSub = String(product.subcategory?._id || product.subcategory || '');
+      const pExt1 = String(product.subcategory1?._id || product.subcategory1 || '');
+      const pExt2 = String(product.subcategory2?._id || product.subcategory2 || '');
+
+      const hierarchyChecks = [
+        (d) => d.targetType === 'product' && String(d.product) === pid,
+        (d) => pExt2 && d.targetType === 'extendedSubcategory2' && String(d.extendedSubcategory2) === pExt2,
+        (d) => pExt1 && d.targetType === 'extendedSubcategory1' && String(d.extendedSubcategory1) === pExt1,
+        (d) => pSub && d.targetType === 'subcategory' && String(d.subcategory) === pSub,
+        (d) => pCat && d.targetType === 'category' && String(d.category) === pCat,
+        (d) => pBrand && d.targetType === 'brand' && String(d.brand) === pBrand,
+      ];
+
+      let nearestMapping = null;
+      for (const check of hierarchyChecks) {
+        const found = discountDocs.find((d) => check(d) && (
+          d.discountType === 'direct' ||
+          ((d.discountType === 'level_based' || d.discountType === 'both') && Array.isArray(d.levels) && d.levels.length > 0)
+        ));
+        if (found) {
+          nearestMapping = found;
+          break;
+        }
+      }
 
       let directDiscountPct = 0;
       let appliedDiscount = null;
-      for (const d of discountDocs) {
-        const matches =
-          (d.targetType === 'product' && String(d.product) === pid) ||
-          (d.targetType === 'brand' && pBrand && String(d.brand) === pBrand) ||
-          (d.targetType === 'category' && pCat && String(d.category) === pCat) ||
-          (d.targetType === 'subcategory' && pSub && String(d.subcategory) === pSub);
-        if (!matches) continue;
-        if ((d.discountType === 'direct' || d.discountType === 'both') && d.directDiscountPercentage > directDiscountPct) {
-          directDiscountPct = d.directDiscountPercentage;
-          appliedDiscount = {
-            discountId: d._id,
-            discountPercentage: d.directDiscountPercentage,
-            level: 'Direct',
-            validFrom: d.validFrom,
-            validTo: d.validTo,
-          };
-        }
+      if (nearestMapping && (nearestMapping.discountType === 'direct' || nearestMapping.discountType === 'both') && nearestMapping.directDiscountPercentage > 0) {
+        directDiscountPct = Number(nearestMapping.directDiscountPercentage);
+        appliedDiscount = {
+          discountId: nearestMapping._id,
+          discountPercentage: directDiscountPct,
+          level: 'Direct',
+          validFrom: nearestMapping.validFrom,
+          validTo: nearestMapping.validTo,
+        };
       }
 
       const dealerPrice = directDiscountPct > 0 ? mrp * (1 - directDiscountPct / 100) : mrp;

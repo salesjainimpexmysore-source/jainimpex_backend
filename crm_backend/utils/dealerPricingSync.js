@@ -197,6 +197,7 @@ export const scheduleDealerPricingDiscountRefresh = (dbConnection) => {
   const current = activeRefreshState.get(dbKey) || {
     running: false,
     pending: false,
+    timer: null,
   };
 
   if (current.running) {
@@ -205,26 +206,31 @@ export const scheduleDealerPricingDiscountRefresh = (dbConnection) => {
     return;
   }
 
-  current.running = true;
-  current.pending = false;
-  activeRefreshState.set(dbKey, current);
+  // Debounce rapid discount edits/approvals by 2 seconds
+  if (current.timer) clearTimeout(current.timer);
+  current.timer = setTimeout(async () => {
+    const state = activeRefreshState.get(dbKey) || {};
+    state.running = true;
+    state.pending = false;
+    state.timer = null;
+    activeRefreshState.set(dbKey, state);
 
-  setImmediate(async () => {
     try {
       const { DealerPricing } = ensureSyncModels(dbConnection);
-      await DealerPricing.updateAllDiscountInfo();
+      await DealerPricing.updateAllDiscountInfo(null, { syncInvoices: false });
     } catch (error) {
       console.error(
         `Background DealerPricing discount refresh failed (${dbKey}):`,
         error.message
       );
     } finally {
-      const state = activeRefreshState.get(dbKey);
-      const shouldRerun = Boolean(state?.pending);
-      activeRefreshState.set(dbKey, { running: false, pending: false });
+      const latest = activeRefreshState.get(dbKey);
+      const shouldRerun = Boolean(latest?.pending);
+      activeRefreshState.set(dbKey, { running: false, pending: false, timer: null });
       if (shouldRerun) {
         scheduleDealerPricingDiscountRefresh(dbConnection);
       }
     }
-  });
+  }, 2000);
+  activeRefreshState.set(dbKey, current);
 };

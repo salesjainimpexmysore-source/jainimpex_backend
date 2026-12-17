@@ -932,7 +932,7 @@ export const calculateDiscount = async (req, res) => {
     let discountPercentage = 0;
 
     if (discount.discountType === 'direct') {
-      discountPercentage = discount.directDiscountPercentage;
+      discountPercentage = discount.directDiscountPercentage || 0;
     } else if (discount.discountType === 'level_based') {
       if (!selectedLevel) {
         return res.json({
@@ -953,6 +953,21 @@ export const calculateDiscount = async (req, res) => {
       }
       
       discountPercentage = level.discountPercentage;
+    } else if (discount.discountType === 'both') {
+      const directPct = Number(discount.directDiscountPercentage || 0);
+      let levelPct = 0;
+      if (selectedLevel) {
+        const level = discount.levels.find(l => l.levelName === selectedLevel);
+        if (!level) {
+          return res.status(400).json({
+            success: false,
+            message: 'Invalid discount level selected'
+          });
+        }
+        levelPct = Number(level.discountPercentage || 0);
+      }
+      // Sequential compounding: direct first, then selected level
+      discountPercentage = parseFloat((100 - (100 - directPct) * (100 - levelPct) / 100).toFixed(4));
     }
 
     // Calculate amounts

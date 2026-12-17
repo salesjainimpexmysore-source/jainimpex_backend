@@ -317,8 +317,6 @@ dealerPricingSchema.methods.updateSalesDiscountInfo = async function(dealerType 
       this.db  // dbConnection
     );
 
-    console.log(`🔍 Checking sales discounts for product ${this.product}: found ${applicableDiscounts.length} applicable discounts`);
-
     if (applicableDiscounts && applicableDiscounts.length > 0) {
       const discount = applicableDiscounts[0]; // Use highest priority discount
       
@@ -345,8 +343,6 @@ dealerPricingSchema.methods.updateSalesDiscountInfo = async function(dealerType 
         this.salesDiscountSource = 'direct';
         this.salesDiscountSourceName = 'Direct Product Discount';
       }
-      
-      console.log(`✅ Applied sales discount to product ${this.product}: ${this.directDiscountPercentage}% direct, max: ${this.maxDiscountPercentage}% from ${this.salesDiscountSource}`);
     } else {
       // Reset sales discount info if no applicable discounts
       this.hasDirectDiscount = false;
@@ -354,8 +350,6 @@ dealerPricingSchema.methods.updateSalesDiscountInfo = async function(dealerType 
       this.maxDiscountPercentage = 0;
       this.salesDiscountSource = null;
       this.salesDiscountSourceName = null;
-      
-      console.log(`❌ No applicable sales discounts found for product ${this.product}`);
     }
     
     return this;
@@ -373,8 +367,6 @@ dealerPricingSchema.methods.updatePurchaseDiscountInfo = async function() {
   try {
     // Find applicable purchase discounts for this product
     const applicableDiscounts = await PurchaseDiscountMapping.findApplicableDiscounts(this.product);
-
-    console.log(`🔍 Checking purchase discounts for product ${this.product}: found ${applicableDiscounts.length} applicable discounts`);
 
     if (applicableDiscounts && applicableDiscounts.length > 0) {
       const discount = applicableDiscounts[0]; // Use highest priority discount
@@ -409,8 +401,6 @@ dealerPricingSchema.methods.updatePurchaseDiscountInfo = async function() {
       }
       
       this.purchaseDiscountInfo.lastDiscountUpdate = new Date();
-      
-      console.log(`✅ Applied purchase discount to product ${this.product}: ${this.purchaseDiscountInfo.directDiscountPercentage}% direct, floating: ${this.purchaseDiscountInfo.floatingDiscountMin}%-${this.purchaseDiscountInfo.floatingDiscountMax}% from ${this.purchaseDiscountInfo.discountSource}`);
     } else {
       // Reset purchase discount info if no applicable discounts
       this.purchaseDiscountInfo = {
@@ -423,8 +413,6 @@ dealerPricingSchema.methods.updatePurchaseDiscountInfo = async function() {
         discountSourceName: null,
         lastDiscountUpdate: new Date()
       };
-      
-      console.log(`❌ No applicable purchase discounts found for product ${this.product}`);
     }
     
     return this;
@@ -474,13 +462,10 @@ dealerPricingSchema.methods.syncPurchasePriceFromInvoices = async function() {
         this.purchasePriceSource = 'supplier_invoice';
         this.lastPurchasePriceUpdate = new Date();
         this.lastSupplierInvoice = recentInvoice._id;
-        
-        console.log(`✅ Synced purchase price for product ${this.product} from supplier invoice: ₹${productItem.unitPrice} → ₹${this.purchasePrice} (after discounts)`);
         return true;
       }
     }
     
-    console.log(`ℹ️ No recent supplier invoice found for product ${this.product}`);
     return false;
   } catch (error) {
     console.error('Error syncing purchase price from invoices for product:', this.product, error);
@@ -489,24 +474,29 @@ dealerPricingSchema.methods.syncPurchasePriceFromInvoices = async function() {
 };
 
 // Static method to update all discount information (enhanced to include purchase discounts)
-dealerPricingSchema.statics.updateAllDiscountInfo = async function(dealerType = null) {
+dealerPricingSchema.statics.updateAllDiscountInfo = async function(dealerType = null, { syncInvoices = true } = {}) {
   try {
     // Get all existing pricing records
     const existingPricingRecords = await this.find({ isActive: true });
     let updatedCount = 0;
 
-    console.log(`🔄 Updating both sales and purchase discount info for ${existingPricingRecords.length} existing pricing records (dealerType: ${dealerType || 'any'})`);
-
-    // Update existing pricing records with both sales and purchase discounts
-    for (const pricing of existingPricingRecords) {
-      await pricing.updateAllDiscountInfo(dealerType);
-      
-      // Also try to sync purchase price from recent invoices
-      await pricing.syncPurchasePriceFromInvoices();
-      
-      await pricing.save();
-      updatedCount++;
+    // Process in concurrent batches of 15 instead of 1-by-1 sequentially
+    const BATCH_SIZE = 15;
+    for (let i = 0; i < existingPricingRecords.length; i += BATCH_SIZE) {
+      const batch = existingPricingRecords.slice(i, i + BATCH_SIZE);
+      await Promise.all(
+        batch.map(async (pricing) => {
+          await pricing.updateAllDiscountInfo(dealerType);
+          if (syncInvoices) {
+            await pricing.syncPurchasePriceFromInvoices();
+          }
+          await pricing.save();
+          updatedCount++;
+        })
+      );
     }
+
+    console.log(`✅ Updated discount info for ${updatedCount} DealerPricing records (dealerType: ${dealerType || 'any'})`);
 
     // Get all products to check for those without pricing records
     // Use this.db to get the connection-specific Product model

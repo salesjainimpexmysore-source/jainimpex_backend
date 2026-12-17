@@ -15,14 +15,14 @@ const getLogModels = (dbConnection) => {
 };
 
 // Cron job to automatically cleanup old logs for ALL companies
-// Runs every day at 2:00 AM to clean up logs older than 7 days
+// Runs every day at 2:00 AM to clean up logs older than 30 days
 const scheduleLogCleanup = () => {
   cron.schedule('0 2 * * *', async () => {
     try {
       console.log('🧹 Running scheduled log cleanup for all companies...');
       
       const cutoffDate = new Date();
-      cutoffDate.setDate(cutoffDate.getDate() - 7);
+      cutoffDate.setDate(cutoffDate.getDate() - 30);
       
       let totalActivityDeleted = 0;
       let totalDownloadDeleted = 0;
@@ -71,7 +71,7 @@ const scheduleLogCleanup = () => {
 };
 
 // Manual function to cleanup logs for a specific company connection
-export const cleanupLogsForConnection = async (dbConnection, daysToKeep = 7) => {
+export const cleanupLogsForConnection = async (dbConnection, daysToKeep = 30) => {
   const cutoffDate = new Date();
   cutoffDate.setDate(cutoffDate.getDate() - daysToKeep);
   
@@ -109,8 +109,8 @@ export const clearAllLogsForConnection = async (dbConnection) => {
 // Function to get log statistics for a specific company connection
 export const getLogStatisticsForConnection = async (dbConnection) => {
   try {
-    const sevenDaysAgo = new Date();
-    sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
+    const thirtyDaysAgo = new Date();
+    thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
     
     const { ActivityLog, DownloadLog } = getLogModels(dbConnection);
     
@@ -124,10 +124,10 @@ export const getLogStatisticsForConnection = async (dbConnection) => {
     ] = await Promise.all([
       ActivityLog.countDocuments().catch(() => 0),
       DownloadLog.countDocuments().catch(() => 0),
-      ActivityLog.countDocuments({ timestamp: { $gte: sevenDaysAgo } }).catch(() => 0),
-      DownloadLog.countDocuments({ timestamp: { $gte: sevenDaysAgo } }).catch(() => 0),
-      ActivityLog.countDocuments({ timestamp: { $lt: sevenDaysAgo } }).catch(() => 0),
-      DownloadLog.countDocuments({ timestamp: { $lt: sevenDaysAgo } }).catch(() => 0)
+      ActivityLog.countDocuments({ timestamp: { $gte: thirtyDaysAgo } }).catch(() => 0),
+      DownloadLog.countDocuments({ timestamp: { $gte: thirtyDaysAgo } }).catch(() => 0),
+      ActivityLog.countDocuments({ timestamp: { $lt: thirtyDaysAgo } }).catch(() => 0),
+      DownloadLog.countDocuments({ timestamp: { $lt: thirtyDaysAgo } }).catch(() => 0)
     ]);
     
     return {

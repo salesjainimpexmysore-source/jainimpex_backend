@@ -29,12 +29,14 @@ export async function findProductDiscount(productId, product, dealerType, conn, 
       ];
     }
 
-    // Priority order: product > brand > subcategory > category
+    // Nearest-parent priority order: product > extendedSubcategory2 > extendedSubcategory1 > subcategory > category > brand
     const priorityQueries = [
-      { ...baseQuery, targetType: 'product',     product:     productId },
-      ...(product.brand?._id      ? [{ ...baseQuery, targetType: 'brand',       brand:       product.brand._id      }] : []),
+      { ...baseQuery, targetType: 'product', product: productId },
+      ...(product.subcategory2?._id ? [{ ...baseQuery, targetType: 'extendedSubcategory2', extendedSubcategory2: product.subcategory2._id }] : []),
+      ...(product.subcategory1?._id ? [{ ...baseQuery, targetType: 'extendedSubcategory1', extendedSubcategory1: product.subcategory1._id }] : []),
       ...(product.subcategory?._id ? [{ ...baseQuery, targetType: 'subcategory', subcategory: product.subcategory._id }] : []),
-      ...(product.category?._id   ? [{ ...baseQuery, targetType: 'category',    category:    product.category._id   }] : []),
+      ...(product.category?._id ? [{ ...baseQuery, targetType: 'category', category: product.category._id }] : []),
+      ...(product.brand?._id ? [{ ...baseQuery, targetType: 'brand', brand: product.brand._id }] : []),
     ];
 
     for (const q of priorityQueries) {
@@ -83,12 +85,17 @@ export function findDealerExtraDiscount(product, dealer) {
   if (!dealer?.extraDiscounts?.length) return 0;
   const active = dealer.extraDiscounts.filter(d => d.isActive);
 
-  // Priority: product > brand > subcategory > category
+  // Priority: product > extendedSubcategory > subcategory > brand > category (matches resolveDealerExtraDiscountBySpecificity)
   const checks = [
-    { type: 'product',     id: product._id?.toString()              },
-    { type: 'brand',       id: product.brand?._id?.toString()       },
-    { type: 'subcategory', id: product.subcategory?._id?.toString() },
-    { type: 'category',    id: product.category?._id?.toString()    },
+    { type: 'product',             id: product._id?.toString()          },
+    { type: 'extendedSubcategory', id: product.subcategory5?._id?.toString() || product.subcategory5?.toString?.() },
+    { type: 'extendedSubcategory', id: product.subcategory4?._id?.toString() || product.subcategory4?.toString?.() },
+    { type: 'extendedSubcategory', id: product.subcategory3?._id?.toString() || product.subcategory3?.toString?.() },
+    { type: 'extendedSubcategory', id: product.subcategory2?._id?.toString() || product.subcategory2?.toString?.() },
+    { type: 'extendedSubcategory', id: product.subcategory1?._id?.toString() || product.subcategory1?.toString?.() },
+    { type: 'subcategory',         id: product.subcategory?._id?.toString() },
+    { type: 'brand',               id: product.brand?._id?.toString()   },
+    { type: 'category',            id: product.category?._id?.toString() },
   ];
 
   for (const { type, id } of checks) {

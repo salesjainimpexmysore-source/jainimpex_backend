@@ -364,29 +364,30 @@ discountMappingSchema.statics.findApplicableDiscounts = async function(productId
     if (dealerType) {
       baseQuery.$or = [
         { applicableDealerTypes: { $size: 0 } }, // No restrictions
+        { applicableDealerTypes: { $exists: false } },
         { applicableDealerTypes: dealerType }
       ];
     }
     
-    // Priority order: Product > Extended Level 2 > Extended Level 1 > Brand > Subcategory > Category
+    // Nearest-parent priority order: Product > Extended Level 2 > Extended Level 1 > Subcategory > Category > Brand
     const discountQueries = [
       // 1. Product-specific discounts (Highest Priority)
       { ...baseQuery, targetType: 'product', product: productId },
       
       // 2. Extended Level 2 discounts (if product has level 2)
-      ...(product.subcategory2 ? [{ ...baseQuery, targetType: 'extendedSubcategory2', extendedSubcategory2: product.subcategory2._id }] : []),
+      ...(product.subcategory2?._id ? [{ ...baseQuery, targetType: 'extendedSubcategory2', extendedSubcategory2: product.subcategory2._id }] : []),
       
       // 3. Extended Level 1 discounts (if product has level 1)
-      ...(product.subcategory1 ? [{ ...baseQuery, targetType: 'extendedSubcategory1', extendedSubcategory1: product.subcategory1._id }] : []),
+      ...(product.subcategory1?._id ? [{ ...baseQuery, targetType: 'extendedSubcategory1', extendedSubcategory1: product.subcategory1._id }] : []),
       
-      // 4. Brand-based discounts
-      { ...baseQuery, targetType: 'brand', brand: product.brand._id },
+      // 4. Subcategory-based discounts
+      ...(product.subcategory?._id ? [{ ...baseQuery, targetType: 'subcategory', subcategory: product.subcategory._id }] : []),
       
-      // 5. Subcategory-based discounts
-      { ...baseQuery, targetType: 'subcategory', subcategory: product.subcategory._id },
+      // 5. Category-based discounts
+      ...(product.category?._id ? [{ ...baseQuery, targetType: 'category', category: product.category._id }] : []),
       
-      // 6. Category-based discounts (Lowest Priority)
-      { ...baseQuery, targetType: 'category', category: product.category._id }
+      // 6. Brand-based discounts (Lowest Priority)
+      ...(product.brand?._id ? [{ ...baseQuery, targetType: 'brand', brand: product.brand._id }] : [])
     ];
     
     // Remove the old extended subcategory logic since we now handle them as separate target types

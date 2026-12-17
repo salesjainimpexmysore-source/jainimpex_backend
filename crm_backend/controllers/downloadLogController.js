@@ -368,7 +368,7 @@ export const deleteDownloadLog = async (req, res) => {
 export const cleanupOldDownloadLogs = async (req, res) => {
   try {
     const { DownloadLog } = getModels(req.dbConnection);
-    const { daysToKeep = 90 } = req.body;
+    const { daysToKeep = 30 } = req.body;
 
     const cutoffDate = new Date();
     cutoffDate.setDate(cutoffDate.getDate() - daysToKeep);
