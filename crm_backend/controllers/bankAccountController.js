@@ -378,8 +378,10 @@ export const recalculateBankBalance = async (req, res) => {
         $match: {
           status: 'Posted',
           voucherType: 'Contra',
-          toAccountType: 'Bank',
-          toAccountId: bankAccount._id
+          $or: [
+            { 'contraDetails.toAccount.accountType': 'Bank', 'contraDetails.toAccount.accountId': bankAccount._id },
+            { toAccountType: 'Bank', toAccountId: bankAccount._id }
+          ]
         }
       },
       { $group: { _id: null, total: { $sum: '$totalAmount' } } }
@@ -389,8 +391,10 @@ export const recalculateBankBalance = async (req, res) => {
         $match: {
           status: 'Posted',
           voucherType: 'Contra',
-          fromAccountType: 'Bank',
-          fromAccountId: bankAccount._id
+          $or: [
+            { 'contraDetails.fromAccount.accountType': 'Bank', 'contraDetails.fromAccount.accountId': bankAccount._id },
+            { fromAccountType: 'Bank', fromAccountId: bankAccount._id }
+          ]
         }
       },
       { $group: { _id: null, total: { $sum: '$totalAmount' } } }
@@ -446,9 +450,35 @@ export const recalculateCashBalance = async (req, res) => {
       { $match: { status: 'Posted', voucherType: 'Payment', transactionMode: 'Cash' } },
       { $group: { _id: null, total: { $sum: '$totalAmount' } } }
     ]);
+    const contraToCashAgg = await Voucher.aggregate([
+      {
+        $match: {
+          status: 'Posted',
+          voucherType: 'Contra',
+          $or: [
+            { 'contraDetails.toAccount.accountType': 'Cash' },
+            { toAccountType: 'Cash' }
+          ]
+        }
+      },
+      { $group: { _id: null, total: { $sum: '$totalAmount' } } }
+    ]);
+    const contraFromCashAgg = await Voucher.aggregate([
+      {
+        $match: {
+          status: 'Posted',
+          voucherType: 'Contra',
+          $or: [
+            { 'contraDetails.fromAccount.accountType': 'Cash' },
+            { fromAccountType: 'Cash' }
+          ]
+        }
+      },
+      { $group: { _id: null, total: { $sum: '$totalAmount' } } }
+    ]);
 
-    const totalReceipts = receiptAgg[0]?.total || 0;
-    const totalPayments = paymentAgg[0]?.total || 0;
+    const totalReceipts = (receiptAgg[0]?.total || 0) + (contraToCashAgg[0]?.total || 0);
+    const totalPayments = (paymentAgg[0]?.total || 0) + (contraFromCashAgg[0]?.total || 0);
     const newBalance = (cashAccount.openingBalance || 0) + totalReceipts - totalPayments;
 
     const oldBalance = cashAccount.currentBalance;

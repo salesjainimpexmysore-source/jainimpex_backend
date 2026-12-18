@@ -11,7 +11,8 @@ import { assertPeriodOpen, handlePeriodLockError } from '../services/periodLockS
 import { postDealerReceipt, reverseDealerReceipt } from '../services/dealerReceiptService.js';
 import { reversePaymentAllocationById } from './paymentAllocationController.js';
 import { withPartyLedgerLock } from '../utils/ledgerLockService.js';
-import { recordCancel } from '../services/auditTrailService.js';
+import { recordCancel, recordUpdate } from '../services/auditTrailService.js';
+import { archiveBeforeDelete } from '../utils/safeDeleteService.js';
 import { 
   splitCashPayment, 
   requiresCashSplitting, 
@@ -257,7 +258,8 @@ export const createReceiptVoucher = async (req, res) => {
         const splits = await splitCashPayment(voucherData, totalAmount, new Date(voucherDate), {
           frequency: splitFrequency || 1,
           direction: splitDirection || 'backward',
-          checkDuplicates: checkDuplicates !== false
+          checkDuplicates: checkDuplicates !== false,
+          dbConnection: req.dbConnection
         });
         
         // Create all split vouchers
@@ -482,7 +484,12 @@ export const createPaymentVoucher = async (req, res) => {
     
     // Handle cash splitting
     if (needsSplitting) {
-      const splits = await splitCashPayment(voucherData, totalAmount, new Date(voucherDate));
+      const splits = await splitCashPayment(voucherData, totalAmount, new Date(voucherDate), {
+        frequency: req.body.splitFrequency || 1,
+        direction: req.body.splitDirection || 'backward',
+        checkDuplicates: req.body.checkDuplicates !== false,
+        dbConnection: req.dbConnection
+      });
       
       for (const splitData of splits) {
         const voucher = new Voucher(splitData);
@@ -704,6 +711,7 @@ export const getVouchers = async (req, res) => {
     const { Voucher, PaymentAllocation } = getModels(req.dbConnection);
     const {
       voucherType,
+      partyType,
       partyId,
       transactionMode,
       bankAccount,
@@ -718,15 +726,29 @@ export const getVouchers = async (req, res) => {
     const query = {};
     
     if (voucherType) query.voucherType = voucherType;
+    if (partyType) query.partyType = partyType;
     if (partyId) query.partyId = partyId;
     if (transactionMode) query.transactionMode = transactionMode;
-    if (bankAccount) query.bankAccount = bankAccount;
+    if (bankAccount) {
+      query.$and = query.$and || [];
+      query.$and.push({
+        $or: [
+          { bankAccount },
+          { 'contraDetails.fromAccount.accountId': bankAccount },
+          { 'contraDetails.toAccount.accountId': bankAccount }
+        ]
+      });
+    }
     if (status) query.status = status;
     
     if (startDate || endDate) {
       query.voucherDate = {};
       if (startDate) query.voucherDate.$gte = new Date(startDate);
-      if (endDate) query.voucherDate.$lte = new Date(endDate);
+      if (endDate) {
+        const end = new Date(endDate);
+        end.setHours(23, 59, 59, 999);
+        query.voucherDate.$lte = end;
+      }
     }
     
     if (search) {
@@ -931,7 +953,7 @@ export const cancelVoucher = async (req, res) => {
     }
 
     const hasAllocations = Number(voucher.allocatedAmount ?? 0) > 0
-      || await PaymentAllocation.exists({ voucherId: voucher._id });
+      || await PaymentAllocation.exists({ voucherId: voucher._id, status: { $ne: 'Reversed' } });
     if (hasAllocations) {
       return res.status(409).json({
         success: false,
@@ -946,7 +968,7 @@ export const cancelVoucher = async (req, res) => {
     await session.withTransaction(async () => {
       // Claim cancellation atomically. Allocation updates require status=Posted
       // and increase allocatedAmount, so exactly one concurrent operation wins.
-      const allocationExists = await PaymentAllocation.exists({ voucherId: voucher._id })
+      const allocationExists = await PaymentAllocation.exists({ voucherId: voucher._id, status: { $ne: 'Reversed' } })
         .session(session);
       if (allocationExists) {
         const error = new Error('Allocated vouchers cannot be cancelled because allocation reversal is not supported.');
@@ -977,15 +999,49 @@ export const cancelVoucher = async (req, res) => {
       }
 
       // Reverse cash/bank in the same transaction as the status claim.
-      const multiplier = voucher.voucherType === 'Receipt' ? -1 : 1;
-      await updateAccountBalance(
-        voucher.voucherType,
-        voucher.transactionMode,
-        voucher.bankAccount,
-        voucher.totalAmount * multiplier,
-        req.dbConnection,
-        { session }
-      );
+      if (voucher.voucherType === 'Contra') {
+        const { BankAccount, CashAccount } = getModels(req.dbConnection);
+        const fromAcc = voucher.contraDetails?.fromAccount;
+        const toAcc = voucher.contraDetails?.toAccount;
+        if (fromAcc?.accountType === 'Cash') {
+          const cashAccount = await CashAccount.getCashAccount();
+          await CashAccount.updateOne(
+            { _id: cashAccount._id },
+            { $inc: { currentBalance: voucher.totalAmount }, $set: { lastUpdated: new Date() } },
+            { session }
+          );
+        } else if (fromAcc?.accountType === 'Bank' && fromAcc?.accountId) {
+          await BankAccount.updateOne(
+            { _id: fromAcc.accountId },
+            { $inc: { currentBalance: voucher.totalAmount }, $set: { updatedAt: new Date() } },
+            { session }
+          );
+        }
+        if (toAcc?.accountType === 'Cash') {
+          const cashAccount = await CashAccount.getCashAccount();
+          await CashAccount.updateOne(
+            { _id: cashAccount._id },
+            { $inc: { currentBalance: -voucher.totalAmount }, $set: { lastUpdated: new Date() } },
+            { session }
+          );
+        } else if (toAcc?.accountType === 'Bank' && toAcc?.accountId) {
+          await BankAccount.updateOne(
+            { _id: toAcc.accountId },
+            { $inc: { currentBalance: -voucher.totalAmount }, $set: { updatedAt: new Date() } },
+            { session }
+          );
+        }
+      } else {
+        // Passing -totalAmount reverses both Receipt (-totalAmount) and Payment (-(-totalAmount) = +totalAmount).
+        await updateAccountBalance(
+          voucher.voucherType,
+          voucher.transactionMode,
+          voucher.bankAccount,
+          voucher.totalAmount * -1,
+          req.dbConnection,
+          { session }
+        );
+      }
 
       // Reverse the dealer subledger only when the source posting exists. Older
       // rows are identified by their deterministic description.
@@ -1088,6 +1144,326 @@ export const cancelVoucher = async (req, res) => {
     });
   } finally {
     if (session) await session.endSession();
+  }
+};
+
+/**
+ * Safely edit a Posted voucher (metadata always editable; financial fields editable in atomic tx when unallocated/non-split/non-cheque)
+ * PUT /api/vouchers/:id
+ */
+export const updateVoucher = async (req, res) => {
+  let session;
+  try {
+    const {
+      Voucher,
+      BankAccount,
+      DealerLedger,
+      SupplierLedger,
+      PaymentAllocation,
+    } = getModels(req.dbConnection);
+
+    const voucher = await Voucher.findById(req.params.id);
+    if (!voucher) {
+      return res.status(404).json({ success: false, message: 'Voucher not found' });
+    }
+    if (voucher.status !== 'Posted') {
+      return res.status(400).json({
+        success: false,
+        message: `Only Posted vouchers can be edited (current status: ${voucher.status})`
+      });
+    }
+
+    const {
+      voucherDate,
+      transactionMode,
+      bankAccount,
+      totalAmount,
+      upiTransactionId,
+      referenceNumber,
+      narration,
+      notes,
+      editReason = ''
+    } = req.body;
+
+    const beforeSnapshot = voucher.toObject();
+
+    const nextDate = voucherDate ? new Date(voucherDate) : new Date(voucher.voucherDate);
+    const nextMode = transactionMode || voucher.transactionMode;
+    const nextBankAccountId = nextMode === 'Cash'
+      ? null
+      : (bankAccount !== undefined ? (bankAccount || null) : (voucher.bankAccount || null));
+    const nextAmount = totalAmount !== undefined ? Number(totalAmount) : Number(voucher.totalAmount);
+
+    if (!Number.isFinite(nextAmount) || nextAmount <= 0) {
+      return res.status(400).json({ success: false, message: 'Amount must be greater than zero' });
+    }
+
+    const oldDateStr = new Date(voucher.voucherDate).toISOString().split('T')[0];
+    const newDateStr = nextDate.toISOString().split('T')[0];
+    const oldBankStr = voucher.bankAccount ? String(voucher.bankAccount) : '';
+    const newBankStr = nextBankAccountId ? String(nextBankAccountId) : '';
+
+    const isFinancialChange =
+      oldDateStr !== newDateStr ||
+      nextMode !== voucher.transactionMode ||
+      oldBankStr !== newBankStr ||
+      Math.abs(nextAmount - Number(voucher.totalAmount)) > 0.001;
+
+    if (!isFinancialChange) {
+      if (upiTransactionId !== undefined) voucher.upiTransactionId = upiTransactionId;
+      if (referenceNumber !== undefined) voucher.referenceNumber = referenceNumber;
+      if (narration !== undefined) voucher.narration = narration;
+      if (notes !== undefined) voucher.notes = notes;
+      voucher.updatedBy = req.user._id;
+      await voucher.save();
+
+      await recordUpdate(req.dbConnection, {
+        entity: 'Voucher',
+        entityId: voucher._id,
+        documentNumber: voucher.voucherNumber,
+        before: beforeSnapshot,
+        after: voucher.toObject(),
+        fields: ['upiTransactionId', 'referenceNumber', 'narration', 'notes'],
+        req,
+        reason: editReason || 'Voucher metadata edited',
+      });
+
+      return res.json({
+        success: true,
+        message: `Voucher ${voucher.voucherNumber} updated successfully`,
+        voucher
+      });
+    }
+
+    // Financial change safety guards
+    if (voucher.isCashSplit) {
+      return res.status(400).json({
+        success: false,
+        message: 'Cash-split vouchers cannot be edited directly. Please cancel and re-enter.'
+      });
+    }
+    if (voucher.voucherType === 'Contra') {
+      return res.status(400).json({
+        success: false,
+        message: 'Contra vouchers cannot be edited directly. Please cancel and re-enter.'
+      });
+    }
+    if (voucher.transactionMode === 'Cheque' || nextMode === 'Cheque' || voucher.cheque) {
+      return res.status(400).json({
+        success: false,
+        message: 'Cheque vouchers cannot be edited directly. Please use Cheque Management or cancel and re-enter.'
+      });
+    }
+    const hasAllocations = Number(voucher.allocatedAmount || 0) > 0
+      || await PaymentAllocation.exists({ voucherId: voucher._id, status: { $ne: 'Reversed' } });
+    if (hasAllocations) {
+      return res.status(409).json({
+        success: false,
+        message: 'Allocated vouchers cannot change financial fields. Reverse the Payment Allocation first.'
+      });
+    }
+    if (nextMode === 'Cash' && nextAmount > 10000) {
+      return res.status(400).json({
+        success: false,
+        message: 'Cash amounts above ₹10,000 require cash splitting. Please cancel and re-enter.'
+      });
+    }
+    if (nextMode !== 'Cash' && !nextBankAccountId) {
+      return res.status(400).json({
+        success: false,
+        message: 'Bank account is required for non-Cash transactions.'
+      });
+    }
+
+    await assertPeriodOpen(req.dbConnection, voucher.voucherDate, 'voucher edit (original date)');
+    await assertPeriodOpen(req.dbConnection, nextDate, 'voucher edit (new date)');
+
+    let nextBankName = null;
+    if (nextBankAccountId) {
+      const bankAcc = await BankAccount.findById(nextBankAccountId);
+      if (!bankAcc) {
+        return res.status(404).json({ success: false, message: 'Selected bank account not found' });
+      }
+      nextBankName = bankAcc.accountName || null;
+    }
+
+    session = await req.dbConnection.startSession();
+    await session.withTransaction(async () => {
+      // 1. Reverse old Cash/Bank balance
+      await updateAccountBalance(
+        voucher.voucherType,
+        voucher.transactionMode,
+        voucher.bankAccount,
+        Number(voucher.totalAmount) * -1,
+        req.dbConnection,
+        { session }
+      );
+
+      // 2. Apply new Cash/Bank balance
+      await updateAccountBalance(
+        voucher.voucherType,
+        nextMode,
+        nextBankAccountId,
+        nextAmount,
+        req.dbConnection,
+        { session }
+      );
+
+      // 3. Update Voucher
+      voucher.voucherDate = nextDate;
+      voucher.financialYear = getFinancialYear(nextDate);
+      voucher.transactionMode = nextMode;
+      voucher.bankAccount = nextBankAccountId;
+      voucher.bankAccountName = nextBankName;
+      voucher.totalAmount = nextAmount;
+      voucher.unallocatedAmount = nextAmount;
+      if (upiTransactionId !== undefined) voucher.upiTransactionId = upiTransactionId;
+      if (referenceNumber !== undefined) voucher.referenceNumber = referenceNumber;
+      if (narration !== undefined) voucher.narration = narration;
+      if (notes !== undefined) voucher.notes = notes;
+      voucher.updatedBy = req.user._id;
+      await voucher.save({ session });
+
+      // 4. Sync DealerLedger / SupplierLedger entry if present
+      if (voucher.partyType === 'Dealer' && voucher.partyId) {
+        const ledgerUpdate = {
+          entryDate: nextDate,
+          paymentMethod: nextMode,
+          bankAccount: nextBankName || undefined,
+        };
+        if (voucher.voucherType === 'Receipt') ledgerUpdate.creditAmount = nextAmount;
+        if (voucher.voucherType === 'Payment') ledgerUpdate.debitAmount = nextAmount;
+        await DealerLedger.updateMany(
+          {
+            dealer: voucher.partyId,
+            $or: [{ referenceId: voucher._id }, { referenceNumber: voucher.voucherNumber }]
+          },
+          { $set: ledgerUpdate },
+          { session }
+        );
+      } else if (voucher.partyType === 'Supplier' && voucher.partyId) {
+        const ledgerUpdate = {
+          entryDate: nextDate,
+          paymentMethod: nextMode,
+        };
+        if (voucher.voucherType === 'Payment') ledgerUpdate.debitAmount = nextAmount;
+        if (voucher.voucherType === 'Receipt') ledgerUpdate.creditAmount = nextAmount;
+        await SupplierLedger.updateMany(
+          {
+            supplier: voucher.partyId,
+            $or: [{ referenceId: voucher._id }, { referenceNumber: voucher.voucherNumber }]
+          },
+          { $set: ledgerUpdate },
+          { session }
+        );
+      }
+
+      // 5. Sync JournalVoucher amount/date if linked
+      const { journalVoucherSchema } = await import('../models/JournalVoucher.js');
+      const JournalVoucher = req.dbConnection.models.JournalVoucher
+        || req.dbConnection.model('JournalVoucher', journalVoucherSchema);
+      const jvQuery = voucher.journalVoucher
+        ? { _id: voucher.journalVoucher, status: 'Posted' }
+        : { referenceId: voucher._id, referenceNumber: voucher.voucherNumber, status: 'Posted' };
+      const jv = await JournalVoucher.findOne(jvQuery).session(session);
+      if (jv) {
+        const updatedEntries = (jv.entries || []).map((entry) => {
+          const obj = entry.toObject ? entry.toObject() : { ...entry };
+          if (Number(obj.debit) > 0) obj.debit = nextAmount;
+          if (Number(obj.credit) > 0) obj.credit = nextAmount;
+          return obj;
+        });
+        jv.voucherDate = nextDate;
+        jv.entries = updatedEntries;
+        jv.totalDebit = nextAmount;
+        jv.totalCredit = nextAmount;
+        jv.totalAmount = nextAmount;
+        if (narration !== undefined && narration) jv.narration = narration;
+        await jv.save({ session });
+      }
+    });
+
+    await recordUpdate(req.dbConnection, {
+      entity: 'Voucher',
+      entityId: voucher._id,
+      documentNumber: voucher.voucherNumber,
+      before: beforeSnapshot,
+      after: voucher.toObject(),
+      fields: ['voucherDate', 'transactionMode', 'bankAccount', 'totalAmount', 'narration', 'notes'],
+      req,
+      reason: editReason || 'Voucher edited',
+    });
+
+    return res.json({
+      success: true,
+      message: `Voucher ${voucher.voucherNumber} updated and balances synced successfully`,
+      voucher
+    });
+  } catch (error) {
+    if (handlePeriodLockError(error, res)) return;
+    console.error('Error updating voucher:', error);
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.message || 'Error updating voucher'
+    });
+  } finally {
+    if (session) await session.endSession();
+  }
+};
+
+/**
+ * Archive & delete an already-Cancelled/Reversed voucher (Super Admin only)
+ * DELETE /api/vouchers/:id/purge
+ */
+export const purgeCancelledVoucher = async (req, res) => {
+  try {
+    const role = String(req.user?.role || '').toLowerCase().replace(/\s+/g, '_');
+    if (role !== 'super_admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'Only Super Admin can delete cancelled vouchers'
+      });
+    }
+
+    const { Voucher } = getModels(req.dbConnection);
+    const voucher = await Voucher.findById(req.params.id);
+    if (!voucher) {
+      return res.status(404).json({
+        success: false,
+        message: 'Voucher not found'
+      });
+    }
+
+    if (!['Cancelled', 'Reversed'].includes(voucher.status)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Only Cancelled or Reversed vouchers can be deleted. Please cancel & reverse it first.'
+      });
+    }
+
+    await archiveBeforeDelete({
+      dbConnection: req.dbConnection,
+      entityType: 'Voucher',
+      collectionName: Voucher.collection.name,
+      doc: voucher,
+      label: `${voucher.voucherNumber} (${voucher.voucherType})`,
+      code: voucher.partyName || voucher.voucherNumber,
+      user: req.user,
+      reason: req.body?.reason || voucher.cancelReason || 'Deleted cancelled voucher'
+    });
+
+    await Voucher.findByIdAndDelete(voucher._id);
+
+    return res.json({
+      success: true,
+      message: `Voucher ${voucher.voucherNumber} archived to Recycle Bin and deleted`
+    });
+  } catch (error) {
+    console.error('Error deleting cancelled voucher:', error);
+    return res.status(500).json({
+      success: false,
+      message: error.message || 'Error deleting cancelled voucher'
+    });
   }
 };
 

@@ -98,6 +98,7 @@ import capitalRoutes from './routes/capitalRoutes.js';
 import loanRoutes from './routes/loanRoutes.js';
 import fixedAssetRoutes from './routes/fixedAssetRoutes.js';
 import downloadLogRoutes from './routes/downloadLogRoutes.js';
+import deletedRecordRoutes from './routes/deletedRecordRoutes.js';
 import priceDeviationRoutes from './routes/priceDeviationRoutes.js';
 import testRoutes from './routes/testRoutes.js';
 import notificationRoutes from './routes/notificationRoutes.js';
@@ -402,6 +403,7 @@ if (useCluster && cluster.isPrimary) {
   app.use('/api/product-recommendations', productRecommendationRoutes);
   app.use('/api/activity-logs', activityLogRoutes);
   app.use('/api/download-logs', downloadLogRoutes);
+  app.use('/api/deleted-records', deletedRecordRoutes);
   app.use('/api/reports', priceDeviationRoutes);
   app.use('/api/balance-sheet', balanceSheetRoutes);
   app.use('/api/audit-trail', auditTrailRoutes);

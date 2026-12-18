@@ -1,5 +1,5 @@
 import { generateVoucherNumber } from './voucherNumberService.js';
-import Voucher from '../models/Voucher.js';
+import DefaultVoucher, { voucherSchema } from '../models/Voucher.js';
 
 // Cash limit per day as per government regulations
 // Section 269ST: No person shall receive ₹20,000 or more in cash
@@ -14,7 +14,10 @@ const CASH_LIMIT_PER_DAY = 10000;
  * @param {String} direction - 'forward' or 'backward'
  * @returns {Promise<Array>} Array of available dates
  */
-const findAvailableCashDates = async (endDate, numberOfSplits, frequency = 1, direction = 'backward') => {
+const findAvailableCashDates = async (endDate, numberOfSplits, frequency = 1, direction = 'backward', dbConnection = null) => {
+  const VoucherModel = dbConnection
+    ? (dbConnection.models.Voucher || dbConnection.model('Voucher', voucherSchema))
+    : DefaultVoucher;
   const availableDates = [];
   let currentDate = new Date(endDate);
   let attempts = 0;
@@ -31,7 +34,7 @@ const findAvailableCashDates = async (endDate, numberOfSplits, frequency = 1, di
     const endOfDay = new Date(currentDate);
     endOfDay.setHours(23, 59, 59, 999);
     
-    const existingCashVoucher = await Voucher.findOne({
+    const existingCashVoucher = await VoucherModel.findOne({
       transactionMode: 'Cash',
       voucherDate: {
         $gte: startOfDay,
@@ -77,7 +80,8 @@ const splitCashPayment = async (voucherData, totalAmount, endDate, options = {})
   const {
     frequency = 1,
     direction = 'backward',
-    checkDuplicates = true
+    checkDuplicates = true,
+    dbConnection = null
   } = options;
   // If amount is within limit, no splitting needed
   if (totalAmount <= CASH_LIMIT_PER_DAY) {
@@ -91,7 +95,7 @@ const splitCashPayment = async (voucherData, totalAmount, endDate, options = {})
   // Find available dates
   let splitDates;
   if (checkDuplicates) {
-    splitDates = await findAvailableCashDates(endDate, totalSplits, frequency, direction);
+    splitDates = await findAvailableCashDates(endDate, totalSplits, frequency, direction, dbConnection);
     if (splitDates.length < totalSplits) {
       throw new Error(`Could not find ${totalSplits} available dates. Only ${splitDates.length} dates available. Please choose different dates or frequency.`);
     }
@@ -116,7 +120,8 @@ const splitCashPayment = async (voucherData, totalAmount, endDate, options = {})
   // Generate parent voucher number
   const parentVoucherNumber = await generateVoucherNumber(
     voucherData.voucherType,
-    endDate
+    endDate,
+    dbConnection
   );
   
   for (let i = 0; i < splitDates.length && remainingAmount > 0; i++) {

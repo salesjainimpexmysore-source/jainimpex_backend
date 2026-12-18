@@ -154,7 +154,7 @@ supplierLedgerSchema.pre("save", async function(next) {
     const lastEntry = await this.constructor.findOne(
       { supplier: this.supplier },
       {},
-      { sort: { 'createdAt': -1 } }
+      { sort: { 'entryDate': -1, 'createdAt': -1 } }
     ).session(session || null);
     
     let previousBalance = 0;

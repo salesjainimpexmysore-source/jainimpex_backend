@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import { chequeSchema } from "../models/Cheque.js";
 import { dealerSchema } from "../models/Dealer.js";
 import { voucherSchema } from "../models/Voucher.js";
@@ -714,9 +715,20 @@ export const getChequeStats = async (req, res) => {
       stats = result[0] || { totalCheques: 0, totalAmount: 0 };
     }
 
-    // Get status counts
+    // Get status counts (convert dealerId to ObjectId and map date filters properly for aggregation)
+    const aggMatch = { isDeleted: false };
+    if (dealerId && mongoose.Types.ObjectId.isValid(dealerId)) {
+      aggMatch.dealerId = new mongoose.Types.ObjectId(dealerId);
+    }
+    if (status) aggMatch.status = status;
+    if (startDate && endDate) {
+      const end = new Date(endDate);
+      end.setHours(23, 59, 59, 999);
+      aggMatch.date = { $gte: new Date(startDate), $lte: end };
+    }
+
     const statusCounts = await Cheque.aggregate([
-      { $match: { isDeleted: false, ...filters } },
+      { $match: aggMatch },
       {
         $group: {
           _id: "$status",

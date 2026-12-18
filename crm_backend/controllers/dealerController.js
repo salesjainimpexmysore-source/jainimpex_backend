@@ -13,6 +13,7 @@ import { dealerCategorySchema } from "../models/DealerCategory.js";
 import { productSchema } from "../models/Product.js";
 import { getDealerCreditExposure } from '../services/dealerCreditService.js';
 import { buildProductSearchConditions } from '../utils/productSearch.js';
+import { archiveBeforeDelete } from '../utils/safeDeleteService.js';
 
 // Helper function to get models from company-specific connection
 const getModels = (dbConnection) => {
@@ -682,7 +683,7 @@ export const updateDealer = async (req, res) => {
 export const deleteDealer = async (req, res) => {
   try {
     // Get models from company-specific connection
-    const { Dealer } = getModels(req.dbConnection);
+    const { Dealer, SalesOrder, DealerInvoice, DealerLedger } = getModels(req.dbConnection);
     
     const dealer = await Dealer.findById(req.params.id);
 
@@ -693,8 +694,31 @@ export const deleteDealer = async (req, res) => {
       });
     }
 
+    const [soCount, invCount, ledgerCount] = await Promise.all([
+      SalesOrder.countDocuments({ dealer: dealer._id }),
+      DealerInvoice.countDocuments({ dealer: dealer._id }),
+      DealerLedger.countDocuments({ dealer: dealer._id }),
+    ]);
+    if (soCount > 0 || invCount > 0 || ledgerCount > 0) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot delete dealer "${dealer.name}" — used in ${soCount} sales order(s), ${invCount} invoice(s), and ${ledgerCount} ledger entry(s). Mark as Inactive instead.`,
+      });
+    }
+
     // Store route ID before deletion
     const routeId = dealer.routeId;
+
+    await archiveBeforeDelete({
+      dbConnection: req.dbConnection,
+      entityType: "Dealer",
+      collectionName: Dealer.collection.name,
+      doc: dealer,
+      label: dealer.name,
+      code: dealer.code,
+      user: req.user,
+      reason: req.body?.reason || "",
+    });
 
     await Dealer.findByIdAndDelete(req.params.id);
 

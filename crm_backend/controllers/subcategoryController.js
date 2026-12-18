@@ -3,6 +3,8 @@ import { extendedSubcategorySchema } from "../models/ExtendedSubcategory.js";
 import { categorySchema } from "../models/Category.js";
 import { brandSchema } from "../models/Brand.js";
 import { productSchema } from "../models/Product.js";
+import { discountMappingSchema } from "../models/DiscountMapping.js";
+import { archiveBeforeDelete } from "../utils/safeDeleteService.js";
 
 // Helper function to get models from company-specific connection
 const getModels = (dbConnection) => {
@@ -12,6 +14,7 @@ const getModels = (dbConnection) => {
     Category: dbConnection.models.Category || dbConnection.model('Category', categorySchema),
     Brand: dbConnection.models.Brand || dbConnection.model('Brand', brandSchema),
     Product: dbConnection.models.Product || dbConnection.model('Product', productSchema),
+    DiscountMapping: dbConnection.models.DiscountMapping || dbConnection.model('DiscountMapping', discountMappingSchema),
   };
 };
 
@@ -425,13 +428,24 @@ export const updateSubcategory = async (req, res) => {
 export const deleteSubcategory = async (req, res) => {
   try {
     // Get models from company-specific connection
-    const { Subcategory, ExtendedSubcategory } = getModels(req.dbConnection);
+    const { Subcategory, ExtendedSubcategory, Product, DiscountMapping } = getModels(req.dbConnection);
     
     const subcategory = await Subcategory.findById(req.params.id);
     if (!subcategory) {
       return res.status(404).json({
         success: false,
         message: "Subcategory not found",
+      });
+    }
+
+    const [productCount, discountCount] = await Promise.all([
+      Product.countDocuments({ subcategory: req.params.id }),
+      DiscountMapping.countDocuments({ subcategory: req.params.id }),
+    ]);
+    if (productCount > 0 || discountCount > 0) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot delete subcategory "${subcategory.name}" — referenced by ${productCount} product(s) and ${discountCount} discount mapping(s).`,
       });
     }
 
@@ -447,6 +461,16 @@ export const deleteSubcategory = async (req, res) => {
           "Cannot delete subcategory with existing extended subcategories",
       });
     }
+
+    await archiveBeforeDelete({
+      dbConnection: req.dbConnection,
+      entityType: "Subcategory",
+      collectionName: Subcategory.collection.name,
+      doc: subcategory,
+      label: subcategory.name,
+      user: req.user,
+      reason: req.body?.reason || "",
+    });
 
     await Subcategory.findByIdAndDelete(req.params.id);
 

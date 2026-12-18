@@ -2,6 +2,9 @@ import { brandSchema } from "../models/Brand.js";
 import { categorySchema } from "../models/Category.js";
 import { subcategorySchema } from "../models/Subcategory.js";
 import { extendedSubcategorySchema } from "../models/ExtendedSubcategory.js";
+import { productSchema } from "../models/Product.js";
+import { discountMappingSchema } from "../models/DiscountMapping.js";
+import { archiveBeforeDelete } from "../utils/safeDeleteService.js";
 
 // Helper function to get models from company-specific connection
 const getModels = (dbConnection) => {
@@ -10,6 +13,8 @@ const getModels = (dbConnection) => {
     Category: dbConnection.models.Category || dbConnection.model('Category', categorySchema),
     Subcategory: dbConnection.models.Subcategory || dbConnection.model('Subcategory', subcategorySchema),
     ExtendedSubcategory: dbConnection.models.ExtendedSubcategory || dbConnection.model('ExtendedSubcategory', extendedSubcategorySchema),
+    Product: dbConnection.models.Product || dbConnection.model('Product', productSchema),
+    DiscountMapping: dbConnection.models.DiscountMapping || dbConnection.model('DiscountMapping', discountMappingSchema),
   };
 };
 
@@ -265,7 +270,7 @@ export const updateBrand = async (req, res) => {
 export const deleteBrand = async (req, res) => {
   try {
     // Get models from company-specific connection
-    const { Brand, Category, Subcategory, ExtendedSubcategory } = getModels(req.dbConnection);
+    const { Brand, Category, Subcategory, ExtendedSubcategory, Product, DiscountMapping } = getModels(req.dbConnection);
     
     const { cascade } = req.query;
     const brand = await Brand.findById(req.params.id);
@@ -277,7 +282,41 @@ export const deleteBrand = async (req, res) => {
       });
     }
 
+    // Referential integrity check: never delete a brand referenced by active products or discount mappings
+    const [productCount, discountCount] = await Promise.all([
+      Product.countDocuments({ brand: brand._id }),
+      DiscountMapping.countDocuments({ brand: brand._id }),
+    ]);
+    if (productCount > 0 || discountCount > 0) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot delete brand "${brand.name}" — referenced by ${productCount} product(s) and ${discountCount} discount mapping(s).`,
+      });
+    }
+
     if (cascade === "true") {
+      // Snapshot cascade children into Recycle Bin before deleting
+      const [extDocs, subDocs, catDocs] = await Promise.all([
+        ExtendedSubcategory.find({ brand: brand._id }).lean(),
+        Subcategory.find({ brand: brand._id }).lean(),
+        Category.find({ brand: brand._id }).lean(),
+      ]);
+
+      await archiveBeforeDelete({
+        dbConnection: req.dbConnection,
+        entityType: "Brand",
+        collectionName: Brand.collection.name,
+        doc: brand,
+        label: brand.name,
+        relatedDocuments: [
+          ...catDocs.map((d) => ({ entityType: "Category", collectionName: Category.collection.name, doc: d })),
+          ...subDocs.map((d) => ({ entityType: "Subcategory", collectionName: Subcategory.collection.name, doc: d })),
+          ...extDocs.map((d) => ({ entityType: "ExtendedSubcategory", collectionName: ExtendedSubcategory.collection.name, doc: d })),
+        ],
+        user: req.user,
+        reason: req.body?.reason || "Cascade delete",
+      });
+
       // Cascade delete: delete brand and all its children
       console.log(`🗑️ Cascade deleting brand: ${brand.name}`);
 
@@ -334,7 +373,17 @@ export const deleteBrand = async (req, res) => {
         });
       }
 
-      // No children, safe to delete
+      // No children, safe to archive & delete
+      await archiveBeforeDelete({
+        dbConnection: req.dbConnection,
+        entityType: "Brand",
+        collectionName: Brand.collection.name,
+        doc: brand,
+        label: brand.name,
+        user: req.user,
+        reason: req.body?.reason || "",
+      });
+
       await Brand.findByIdAndDelete(brand._id);
 
       res.json({

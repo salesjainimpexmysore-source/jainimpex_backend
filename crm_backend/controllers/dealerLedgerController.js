@@ -308,10 +308,10 @@ export const getDealerLedgerByDealer = async (req, res) => {
       dateFilter.$lte = end;
     }
 
-    // ── 1. Old DealerLedger entries (invoices + payments recorded the old way) ──
+    // ── 1. Old DealerLedger entries (invoices + payments + adjustments/reversals) ──
     const oldLedgerFilter = { 
       dealer: dealerId,
-      transactionType: { $in: ['Invoice', 'Payment', 'Advance Payment', 'Advance Adjustment', 'Credit Note'] }
+      transactionType: { $in: ['Invoice', 'Payment', 'Advance Payment', 'Advance Adjustment', 'Credit Note', 'Adjustment', 'Opening Balance'] }
     };
     if (startDate || endDate) oldLedgerFilter.entryDate = dateFilter;
     if (transactionType && transactionType !== 'all') oldLedgerFilter.transactionType = transactionType;
@@ -331,15 +331,17 @@ export const getDealerLedgerByDealer = async (req, res) => {
     );
 
     // ── 2. New-system invoices NOT already in old ledger ──
-    // FIX: use 'dealer' field (not 'dealerId'), exclude drafts and deleted
+    // FIX: use 'dealer' field (not 'dealerId'), exclude drafts, deleted, cancelled, and rejected
     const invoiceFilter = { 
       dealer: dealerId,
       isDeleted: false,
-      isDraft: false
+      isDraft: false,
+      status: { $nin: ['Draft', 'Cancelled', 'Rejected'] }
     };
     if (startDate || endDate) invoiceFilter.invoiceDate = dateFilter;
 
-    const invoices = await DealerInvoice.find(invoiceFilter).lean();
+    const shouldLoadInvoices = !transactionType || transactionType === 'all' || transactionType === 'Invoice';
+    const invoices = shouldLoadInvoices ? await DealerInvoice.find(invoiceFilter).lean() : [];
 
     // ── 3. Payment allocations — DO NOT add these as separate ledger entries.
     // The voucherController already creates a DealerLedger entry when a Receipt voucher

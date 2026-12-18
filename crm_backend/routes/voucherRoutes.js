@@ -34,7 +34,13 @@ router.get('/unadjusted', logActivity("Voucher Entry", "Viewed unadjusted vouche
 // Get voucher by ID
 router.get('/:id', logActivity("Voucher Entry", "Viewed voucher details", "READ"), voucherController.getVoucherById);
 
+// Edit voucher (safe metadata or atomic financial edit)
+router.put('/:id', logActivity("Voucher Entry", "Edited voucher", "UPDATE"), voucherController.updateVoucher);
+
 // Cancel voucher
 router.delete('/:id', logActivity("Voucher Entry", "Cancelled voucher", "DELETE"), voucherController.cancelVoucher);
+
+// Archive & delete already-cancelled voucher (Super Admin)
+router.delete('/:id/purge', logActivity("Voucher Entry", "Archived and deleted cancelled voucher", "DELETE"), voucherController.purgeCancelledVoucher);
 
 export default router;

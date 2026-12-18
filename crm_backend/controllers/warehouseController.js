@@ -366,6 +366,17 @@ export const deleteWarehouse = async (req, res) => {
       });
     }
 
+    const positiveStock = await req.dbConnection.db
+      .collection("stockmovements")
+      .findOne({ warehouseId: warehouse._id, balance: { $gt: 0 } })
+      .catch(() => null);
+    if (positiveStock) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot deactivate/delete warehouse "${warehouse.name}" — positive stock exists in this warehouse.`
+      });
+    }
+
     // Soft delete
     warehouse.isActive = false;
     await warehouse.save();

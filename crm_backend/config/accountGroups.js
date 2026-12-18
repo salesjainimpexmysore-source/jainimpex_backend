@@ -64,7 +64,7 @@ export const LEDGER_GROUPS = Object.keys(PARENT_GROUP_MAP);
  * Groups that belong on the Balance Sheet (everything except income/expense).
  * Used to decide whether a group is a balance-sheet or P&L group.
  */
-export const PNL_LEDGER_GROUPS = ['Sales', 'Purchase', 'Direct Expenses', 'Indirect Expenses'];
+export const PNL_LEDGER_GROUPS = ['Sales', 'Indirect Income', 'Purchase', 'Direct Expenses', 'Indirect Expenses'];
 
 export const isPnLGroup = (accountGroup) => PNL_LEDGER_GROUPS.includes(accountGroup);
 

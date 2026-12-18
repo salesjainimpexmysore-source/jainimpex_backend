@@ -10,6 +10,7 @@ import { dealerInvoiceSchema } from "../models/DealerInvoice.js";
 import { dealerPricingSchema } from "../models/DealerPricing.js";
 import { productPriceListHistorySchema } from "../models/ProductPriceListHistory.js";
 import { warehouseSchema } from "../models/Warehouse.js";
+import { archiveBeforeDelete } from "../utils/safeDeleteService.js";
 import StockMovementService from "../services/stockMovementService.js";
 import { getLowStockSnapshot } from "../services/dashboardStockService.js";
 import mongoose from "mongoose";
@@ -1009,6 +1010,17 @@ export const deleteProduct = async (req, res) => {
         message: `Cannot delete "${product.itemName}" — it is used in ${invoiceCount} invoice(s). Deletion is not allowed.`,
       });
     }
+
+    await archiveBeforeDelete({
+      dbConnection: req.dbConnection,
+      entityType: "Product",
+      collectionName: Product.collection.name,
+      doc: product,
+      label: product.itemName,
+      code: product.productCode,
+      user: req.user,
+      reason: req.body?.reason || "",
+    });
 
     await Product.findByIdAndDelete(productId);
 

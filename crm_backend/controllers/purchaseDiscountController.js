@@ -6,6 +6,7 @@ import { categorySchema } from '../models/Category.js';
 import { subcategorySchema } from '../models/Subcategory.js';
 import { extendedSubcategorySchema } from '../models/ExtendedSubcategory.js';
 import { scheduleDealerPricingDiscountRefresh } from '../utils/dealerPricingSync.js';
+import { archiveBeforeDelete } from '../utils/safeDeleteService.js';
 
 // Helper function to get models for the current company database
 const getModels = (dbConnection) => {
@@ -375,6 +376,17 @@ export const deletePurchaseDiscount = async (req, res) => {
         message: 'Purchase discount mapping not found'
       });
     }
+
+    await archiveBeforeDelete({
+      dbConnection: req.dbConnection,
+      entityType: 'PurchaseDiscountMapping',
+      collectionName: PurchaseDiscountMapping.collection.name,
+      doc: discount,
+      label: discount.discountName,
+      code: discount.targetType,
+      user: req.user,
+      reason: req.body?.reason || '',
+    });
 
     await PurchaseDiscountMapping.findByIdAndDelete(req.params.id);
 

@@ -1,6 +1,7 @@
 import { accountMasterSchema } from '../models/AccountMaster.js';
 import { journalVoucherSchema } from '../models/JournalVoucher.js';
 import { PRIMARY_GROUPS, parentGroupFor } from '../config/accountGroups.js';
+import { archiveBeforeDelete } from '../utils/safeDeleteService.js';
 
 const getModels = (dbConnection) => {
   return {
@@ -218,10 +219,31 @@ export const updateAccount = async (req, res) => {
 
 export const deleteAccount = async (req, res) => {
   try {
-    const { AccountMaster } = getModels(req.dbConnection);
+    const { AccountMaster, JournalVoucher } = getModels(req.dbConnection);
     const account = await AccountMaster.findById(req.params.id);
     if (!account) return res.status(404).json({ success: false, message: 'Account not found' });
     if (account.isSystem) return res.status(400).json({ success: false, message: 'System accounts cannot be deleted' });
+
+    const jvCount = await JournalVoucher.countDocuments({
+      $or: [{ 'entries.accountId': account._id }, { 'entries.accountName': account.accountName }],
+    });
+    if (jvCount > 0) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot delete account "${account.accountName}" — used in ${jvCount} journal voucher(s). Mark as Inactive instead.`,
+      });
+    }
+
+    await archiveBeforeDelete({
+      dbConnection: req.dbConnection,
+      entityType: 'AccountMaster',
+      collectionName: AccountMaster.collection.name,
+      doc: account,
+      label: account.accountName,
+      code: account.accountGroup,
+      user: req.user,
+      reason: req.body?.reason || '',
+    });
 
     await account.deleteOne();
     res.json({ success: true, message: 'Account deleted' });

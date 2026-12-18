@@ -3,6 +3,8 @@ import { productSchema } from "../models/Product.js";
 import { subcategorySchema } from "../models/Subcategory.js";
 import { extendedSubcategorySchema } from "../models/ExtendedSubcategory.js";
 import { brandSchema } from "../models/Brand.js";
+import { discountMappingSchema } from "../models/DiscountMapping.js";
+import { archiveBeforeDelete } from "../utils/safeDeleteService.js";
 
 // Helper function to get models from company-specific connection
 const getModels = (dbConnection) => {
@@ -12,6 +14,7 @@ const getModels = (dbConnection) => {
     ExtendedSubcategory: dbConnection.models.ExtendedSubcategory || dbConnection.model('ExtendedSubcategory', extendedSubcategorySchema),
     Brand: dbConnection.models.Brand || dbConnection.model('Brand', brandSchema),
     Product: dbConnection.models.Product || dbConnection.model('Product', productSchema),
+    DiscountMapping: dbConnection.models.DiscountMapping || dbConnection.model('DiscountMapping', discountMappingSchema),
   };
 };
 
@@ -437,7 +440,7 @@ export const getCategoryChildCounts = async (req, res) => {
 export const deleteCategoryWithCascade = async (req, res) => {
   try {
     // Get models from company-specific connection
-    const { Category, Subcategory, ExtendedSubcategory } = getModels(req.dbConnection);
+    const { Category, Subcategory, ExtendedSubcategory, Product, DiscountMapping } = getModels(req.dbConnection);
     
     const categoryId = req.params.id;
     const { cascade } = req.query; // ?cascade=true for cascade deletion
@@ -450,7 +453,37 @@ export const deleteCategoryWithCascade = async (req, res) => {
       });
     }
 
+    const [productCount, discountCount] = await Promise.all([
+      Product.countDocuments({ category: categoryId }),
+      DiscountMapping.countDocuments({ category: categoryId }),
+    ]);
+    if (productCount > 0 || discountCount > 0) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot delete category "${category.name}" — referenced by ${productCount} product(s) and ${discountCount} discount mapping(s).`,
+      });
+    }
+
     if (cascade === "true") {
+      const [extDocs, subDocs] = await Promise.all([
+        ExtendedSubcategory.find({ category: categoryId }).lean(),
+        Subcategory.find({ category: categoryId }).lean(),
+      ]);
+
+      await archiveBeforeDelete({
+        dbConnection: req.dbConnection,
+        entityType: "Category",
+        collectionName: Category.collection.name,
+        doc: category,
+        label: category.name,
+        relatedDocuments: [
+          ...subDocs.map((d) => ({ entityType: "Subcategory", collectionName: Subcategory.collection.name, doc: d })),
+          ...extDocs.map((d) => ({ entityType: "ExtendedSubcategory", collectionName: ExtendedSubcategory.collection.name, doc: d })),
+        ],
+        user: req.user,
+        reason: req.body?.reason || "Cascade delete",
+      });
+
       // Cascade deletion: delete category and all its children
       console.log(`🗑️ Cascade deleting category: ${category.name}`);
 
@@ -503,7 +536,17 @@ export const deleteCategoryWithCascade = async (req, res) => {
         });
       }
 
-      // No children, safe to delete
+      // No children, safe to archive & delete
+      await archiveBeforeDelete({
+        dbConnection: req.dbConnection,
+        entityType: "Category",
+        collectionName: Category.collection.name,
+        doc: category,
+        label: category.name,
+        user: req.user,
+        reason: req.body?.reason || "",
+      });
+
       await Category.findByIdAndDelete(categoryId);
 
       res.json({
@@ -524,13 +567,24 @@ export const deleteCategoryWithCascade = async (req, res) => {
 export const deleteCategory = async (req, res) => {
   try {
     // Get models from company-specific connection
-    const { Category, Subcategory } = getModels(req.dbConnection);
+    const { Category, Subcategory, Product, DiscountMapping } = getModels(req.dbConnection);
     
     const category = await Category.findById(req.params.id);
     if (!category) {
       return res.status(404).json({
         success: false,
         message: "Category not found",
+      });
+    }
+
+    const [productCount, discountCount] = await Promise.all([
+      Product.countDocuments({ category: req.params.id }),
+      DiscountMapping.countDocuments({ category: req.params.id }),
+    ]);
+    if (productCount > 0 || discountCount > 0) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot delete category "${category.name}" — referenced by ${productCount} product(s) and ${discountCount} discount mapping(s).`,
       });
     }
 
@@ -547,6 +601,16 @@ export const deleteCategory = async (req, res) => {
         childCount: subcategoryCount,
       });
     }
+
+    await archiveBeforeDelete({
+      dbConnection: req.dbConnection,
+      entityType: "Category",
+      collectionName: Category.collection.name,
+      doc: category,
+      label: category.name,
+      user: req.user,
+      reason: req.body?.reason || "",
+    });
 
     await Category.findByIdAndDelete(req.params.id);
 

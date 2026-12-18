@@ -3,6 +3,8 @@ import { brandSchema } from "../models/Brand.js";
 import { categorySchema } from "../models/Category.js";
 import { subcategorySchema } from "../models/Subcategory.js";
 import { productSchema } from "../models/Product.js";
+import { discountMappingSchema } from "../models/DiscountMapping.js";
+import { archiveBeforeDelete } from "../utils/safeDeleteService.js";
 import {
   getPaginationParams,
   createPaginationResponse,
@@ -19,6 +21,7 @@ const getModels = (dbConnection) => {
     // getExtendedSubcategoryParentChangePreview, which call Product.updateMany /
     // Product.countDocuments. Without this entry both endpoints threw a TypeError.
     Product: dbConnection.models.Product || dbConnection.model('Product', productSchema),
+    DiscountMapping: dbConnection.models.DiscountMapping || dbConnection.model('DiscountMapping', discountMappingSchema),
   };
 };
 
@@ -560,7 +563,7 @@ export const updateExtendedSubcategory = async (req, res) => {
 export const deleteExtendedSubcategory = async (req, res) => {
   try {
     // Get models from company-specific connection
-    const { ExtendedSubcategory } = getModels(req.dbConnection);
+    const { ExtendedSubcategory, Product, DiscountMapping } = getModels(req.dbConnection);
     
     const extendedSubcategory = await ExtendedSubcategory.findById(
       req.params.id
@@ -569,6 +572,28 @@ export const deleteExtendedSubcategory = async (req, res) => {
       return res.status(404).json({
         success: false,
         message: "Extended subcategory not found",
+      });
+    }
+
+    const extId = req.params.id;
+    const [productCount, discountCount] = await Promise.all([
+      Product.countDocuments({
+        $or: [
+          { subcategory1: extId },
+          { subcategory2: extId },
+          { subcategory3: extId },
+          { subcategory4: extId },
+          { subcategory5: extId },
+        ],
+      }),
+      DiscountMapping.countDocuments({
+        $or: [{ extendedSubcategory1: extId }, { extendedSubcategory2: extId }],
+      }),
+    ]);
+    if (productCount > 0 || discountCount > 0) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot delete "${extendedSubcategory.name}" — referenced by ${productCount} product(s) and ${discountCount} discount mapping(s).`,
       });
     }
 
@@ -583,6 +608,16 @@ export const deleteExtendedSubcategory = async (req, res) => {
         message: "Cannot delete extended subcategory that has children",
       });
     }
+
+    await archiveBeforeDelete({
+      dbConnection: req.dbConnection,
+      entityType: "ExtendedSubcategory",
+      collectionName: ExtendedSubcategory.collection.name,
+      doc: extendedSubcategory,
+      label: extendedSubcategory.name,
+      user: req.user,
+      reason: req.body?.reason || "",
+    });
 
     await ExtendedSubcategory.findByIdAndDelete(req.params.id);
 

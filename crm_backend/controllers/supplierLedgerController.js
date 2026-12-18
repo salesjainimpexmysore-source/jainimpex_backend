@@ -244,7 +244,7 @@ export const getSupplierLedgerBySupplier = async (req, res) => {
     const limitNumber = parseInt(limit);
 
     // Stable ordering: by date, then Invoice before Payment on the same day
-    const typeOrder = { 'Invoice': 1, 'Payment': 2, 'Debit Note': 3, 'Adjustment': 4, 'Opening Balance': 5 };
+    const typeOrder = { 'Opening Balance': 0, 'Invoice': 1, 'Payment': 2, 'Debit Note': 3, 'Adjustment': 4 };
     const sortByDateType = (a, b) => {
       const da = new Date(a.entryDate); da.setHours(0, 0, 0, 0);
       const db = new Date(b.entryDate); db.setHours(0, 0, 0, 0);

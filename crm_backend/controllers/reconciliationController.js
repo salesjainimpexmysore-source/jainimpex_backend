@@ -274,9 +274,11 @@ export const performAutoReconciliation = async (req, res) => {
     // Build date filter
     let dateFilter = {};
     if (dateRange && dateRange.startDate && dateRange.endDate) {
+      const end = new Date(dateRange.endDate);
+      end.setHours(23, 59, 59, 999);
       dateFilter = {
         $gte: new Date(dateRange.startDate),
-        $lte: new Date(dateRange.endDate)
+        $lte: end
       };
     }
 
@@ -427,18 +429,18 @@ export const performAutoReconciliation = async (req, res) => {
             return;
           }
           
-          const grnItem = grn.items.find(item => 
+          const matchedItems = grn.items.filter(item => 
             item.productId && item.productId._id && 
             item.productId._id.toString() === productId
           );
-          if (grnItem) {
+          matchedItems.forEach(grnItem => {
             grnItems.push({
               grnId: grn._id,
               grnNo: grn.grnNo,
               grnDate: grn.grnDate,
               ...grnItem
             });
-          }
+          });
         });
 
         const totalReceivedQuantity = grnItems.reduce((sum, item) => sum + (item.receivedQuantity || 0), 0);
@@ -505,18 +507,18 @@ export const performAutoReconciliation = async (req, res) => {
             return;
           }
           
-          const invoiceItem = invoice.items.find(item => 
+          const matchedItems = invoice.items.filter(item => 
             item.product && item.product._id && 
             item.product._id.toString() === productId
           );
-          if (invoiceItem) {
+          matchedItems.forEach(invoiceItem => {
             invoiceItems.push({
               invoiceId: invoice._id,
               invoiceNumber: invoice.invoiceNumber,
               invoiceDate: invoice.invoiceDate,
               ...invoiceItem
             });
-          }
+          });
         });
 
         const totalInvoiceQuantity = invoiceItems.reduce((sum, item) => sum + (item.quantity || 0), 0);
@@ -646,9 +648,11 @@ export const getReconciliationSummary = async (req, res) => {
     
     let dateFilter = {};
     if (dateRange && dateRange.startDate && dateRange.endDate) {
+      const end = new Date(dateRange.endDate);
+      end.setHours(23, 59, 59, 999);
       dateFilter = {
         $gte: new Date(dateRange.startDate),
-        $lte: new Date(dateRange.endDate)
+        $lte: end
       };
     }
 

@@ -5,6 +5,7 @@ import { subcategorySchema } from '../models/Subcategory.js';
 import { brandSchema } from '../models/Brand.js';
 import { extendedSubcategorySchema } from '../models/ExtendedSubcategory.js';
 import { scheduleDealerPricingDiscountRefresh } from '../utils/dealerPricingSync.js';
+import { archiveBeforeDelete } from '../utils/safeDeleteService.js';
 
 // Helper function to get models for the current company database
 const getModels = (dbConnection) => {
@@ -821,6 +822,17 @@ export const deleteDiscountMapping = async (req, res) => {
         message: 'Only draft discount mappings can be deleted. Super Admin can delete any discount.'
       });
     }
+
+    await archiveBeforeDelete({
+      dbConnection: req.dbConnection,
+      entityType: 'DiscountMapping',
+      collectionName: DiscountMapping.collection.name,
+      doc: discountMapping,
+      label: discountMapping.discountName,
+      code: discountMapping.targetType,
+      user: req.user,
+      reason: req.body?.reason || '',
+    });
 
     await DiscountMapping.findByIdAndDelete(req.params.id);
 

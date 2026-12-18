@@ -2,6 +2,7 @@
 import { supplierSchema } from "../models/Supplier.js";
 import { schemeTypeSchema } from "../models/SchemeType.js";
 import { paymentTermSchema } from "../models/PaymentTerm.js";
+import { archiveBeforeDelete } from "../utils/safeDeleteService.js";
 
 // Helper function to get models from company-specific connection
 const getModels = (dbConnection) => {
@@ -315,6 +316,30 @@ export const deleteSupplier = async (req, res) => {
         message: 'Supplier not found'
       });
     }
+
+    const db = req.dbConnection.db;
+    const [poCount, grnCount, siCount] = await Promise.all([
+      db.collection('purchaseorders').countDocuments({ supplier: supplier._id }).catch(() => 0),
+      db.collection('grns').countDocuments({ supplier: supplier._id }).catch(() => 0),
+      db.collection('supplierinvoices').countDocuments({ supplier: supplier._id }).catch(() => 0),
+    ]);
+    if (poCount > 0 || grnCount > 0 || siCount > 0) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot delete supplier "${supplier.name}" — used in ${poCount} PO(s), ${grnCount} GRN(s), and ${siCount} supplier invoice(s). Mark as Inactive instead.`
+      });
+    }
+
+    await archiveBeforeDelete({
+      dbConnection: req.dbConnection,
+      entityType: 'Supplier',
+      collectionName: Supplier.collection.name,
+      doc: supplier,
+      label: supplier.name,
+      code: supplier.code,
+      user: req.user,
+      reason: req.body?.reason || ''
+    });
 
     await Supplier.findByIdAndDelete(req.params.id);
 
