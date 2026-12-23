@@ -370,7 +370,7 @@ export const getAllAttendance = async (req, res) => {
     if (userIds.length > 0) {
       // First try master (jain-impex)
       const users = await MasterUser.find({ _id: { $in: userIds } }).select('name phone email').lean();
-      users.forEach(u => { userMap[u._id.toString()] = u; });
+      users.forEach(u => { userMap[u._id.toString()] = { ...u, company: ATTENDANCE_MASTER_COMPANY }; });
 
       // For any userIds NOT found in jain-impex, search other company DBs
       const missingIds = userIds.filter(id => !userMap[id]);
@@ -383,7 +383,7 @@ export const getAllAttendance = async (req, res) => {
             const CompanyUser = conn.models.User || conn.model('User', userSchema);
             const found = await CompanyUser.find({ _id: { $in: missingIds } }).select('name phone email').lean();
             found.forEach(u => {
-              userMap[u._id.toString()] = u;
+              userMap[u._id.toString()] = { ...u, company };
               const idx = missingIds.indexOf(u._id.toString());
               if (idx >= 0) missingIds.splice(idx, 1);
             });
@@ -392,12 +392,16 @@ export const getAllAttendance = async (req, res) => {
       }
     }
 
-    // Attach user info
+    // Attach user info + company
     const enriched = attendances
-      .map(a => ({
-        ...a,
-        user: userMap[a.user?.toString()] || null,
-      }))
+      .map(a => {
+        const u = userMap[a.user?.toString()] || null;
+        return {
+          ...a,
+          user: u,
+          company: a.company || u?.company || ATTENDANCE_MASTER_COMPANY,
+        };
+      })
       .filter(a => a.user !== null);
 
     res.status(200).json({
@@ -405,8 +409,8 @@ export const getAllAttendance = async (req, res) => {
       data: enriched,
       pagination: {
         currentPage: parseInt(page),
-        totalPages: Math.ceil(enriched.length / parseInt(limit)),
-        totalItems: enriched.length,
+        totalPages: Math.ceil(total / parseInt(limit)),
+        totalItems: total,
         itemsPerPage: parseInt(limit),
       },
     });

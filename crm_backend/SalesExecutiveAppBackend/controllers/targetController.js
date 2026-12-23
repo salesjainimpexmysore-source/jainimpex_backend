@@ -453,7 +453,7 @@ export const updateTarget = async (req, res) => {
     console.log(`✅ Target updated: ${target.targetNumber}`);
 
     // Notify the SE that their target was updated
-    notifySE(req, target.salesExecutive, 'target_assigned',
+    notifySE(req, target.salesExecutive?._id || target.salesExecutive, 'target_assigned',
       '📝 Target Updated',
       `Your ${target.targetType} target ${target.targetNumber} has been updated by admin.`,
       { targetId: target._id.toString(), targetNumber: target.targetNumber }

@@ -438,6 +438,14 @@ export const createDiscountMapping = async (req, res) => {
 
     scheduleDealerPricingDiscountRefresh(req.dbConnection);
 
+    if (discountMapping.status === 'Pending Approval') {
+      try {
+        const { notifyDiscountPendingApproval } = await import('../services/adminNotificationService.js');
+        const company = req.company || req.headers['x-company'];
+        notifyDiscountPendingApproval(discountMapping.discountName, discountMapping.targetType, company);
+      } catch { /* non-blocking */ }
+    }
+
     res.status(201).json({
       success: true,
       message: 'Discount mapping created successfully',

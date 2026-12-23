@@ -557,6 +557,13 @@ export const updateChequeStatus = async (req, res) => {
     }
 
     const cheque = await models.Cheque.findById(chequeId).populate('dealerId', 'name code');
+    if (!replayed && ['Bounced', 'Cleared'].includes(status)) {
+      try {
+        const { notifyChequeStatus } = await import('../services/adminNotificationService.js');
+        const company = req.company || req.headers['x-company'];
+        notifyChequeStatus(cheque?.chequeNo, status, cheque?.dealerId?.name, cheque?.amount, company, req.body?.bounceReason || '');
+      } catch { /* non-blocking */ }
+    }
     return res.json({
       success: true,
       replayed,

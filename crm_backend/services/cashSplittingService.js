@@ -14,7 +14,14 @@ const CASH_LIMIT_PER_DAY = 10000;
  * @param {String} direction - 'forward' or 'backward'
  * @returns {Promise<Array>} Array of available dates
  */
-const findAvailableCashDates = async (endDate, numberOfSplits, frequency = 1, direction = 'backward', dbConnection = null) => {
+const findAvailableCashDates = async (
+  endDate,
+  numberOfSplits,
+  frequency = 1,
+  direction = 'backward',
+  dbConnection = null,
+  partyFilter = null
+) => {
   const VoucherModel = dbConnection
     ? (dbConnection.models.Voucher || dbConnection.model('Voucher', voucherSchema))
     : DefaultVoucher;
@@ -22,13 +29,24 @@ const findAvailableCashDates = async (endDate, numberOfSplits, frequency = 1, di
   let currentDate = new Date(endDate);
   let attempts = 0;
   const maxAttempts = numberOfSplits * 10; // Prevent infinite loops
+  const parsedFrequency = Math.max(1, parseInt(frequency, 10) || 1);
+
+  const partyQuery = {};
+  if (partyFilter?.partyId) {
+    partyQuery.partyId = partyFilter.partyId;
+    if (partyFilter.partyType) partyQuery.partyType = partyFilter.partyType;
+  } else if (partyFilter?.partyType === 'Other' && partyFilter?.partyName?.trim()) {
+    const escapedName = partyFilter.partyName.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    partyQuery.partyType = 'Other';
+    partyQuery.partyName = { $regex: new RegExp(`^\\s*${escapedName}\\s*$`, 'i') };
+  }
   
-  console.log(`🔍 Finding ${numberOfSplits} available dates from ${currentDate.toDateString()}, direction: ${direction}, frequency: ${frequency}`);
+  console.log(`🔍 Finding ${numberOfSplits} available dates from ${currentDate.toDateString()}, direction: ${direction}, frequency: ${parsedFrequency}`);
   
   while (availableDates.length < numberOfSplits && attempts < maxAttempts) {
     attempts++;
     
-    // Check if this date already has a cash voucher
+    // Check if this date already has a cash voucher for this party (or globally if no party specified)
     const startOfDay = new Date(currentDate);
     startOfDay.setHours(0, 0, 0, 0);
     const endOfDay = new Date(currentDate);
@@ -40,7 +58,8 @@ const findAvailableCashDates = async (endDate, numberOfSplits, frequency = 1, di
         $gte: startOfDay,
         $lte: endOfDay
       },
-      status: { $ne: 'Cancelled' }
+      status: { $ne: 'Cancelled' },
+      ...partyQuery
     });
     
     if (!existingCashVoucher) {
@@ -52,9 +71,9 @@ const findAvailableCashDates = async (endDate, numberOfSplits, frequency = 1, di
     
     // Move to next date based on direction and frequency
     if (direction === 'backward') {
-      currentDate.setDate(currentDate.getDate() - frequency);
+      currentDate.setDate(currentDate.getDate() - parsedFrequency);
     } else {
-      currentDate.setDate(currentDate.getDate() + frequency);
+      currentDate.setDate(currentDate.getDate() + parsedFrequency);
     }
   }
   
@@ -95,7 +114,11 @@ const splitCashPayment = async (voucherData, totalAmount, endDate, options = {})
   // Find available dates
   let splitDates;
   if (checkDuplicates) {
-    splitDates = await findAvailableCashDates(endDate, totalSplits, frequency, direction, dbConnection);
+    splitDates = await findAvailableCashDates(endDate, totalSplits, frequency, direction, dbConnection, {
+      partyType: voucherData.partyType,
+      partyId: voucherData.partyId,
+      partyName: voucherData.partyName
+    });
     if (splitDates.length < totalSplits) {
       throw new Error(`Could not find ${totalSplits} available dates. Only ${splitDates.length} dates available. Please choose different dates or frequency.`);
     }
@@ -246,6 +269,54 @@ const getSplitPreview = (amount, endDate = new Date(), options = {}) => {
 };
 
 /**
+ * Async split preview that matches actual split creation (including conflict detection)
+ */
+const getDetailedSplitPreview = async (amount, endDate = new Date(), options = {}) => {
+  const {
+    frequency = 1,
+    direction = 'backward',
+    skipWeekends = false,
+    checkDuplicates = true,
+    dbConnection = null,
+    partyFilter = null
+  } = options;
+
+  if (amount <= CASH_LIMIT_PER_DAY) {
+    return getSplitPreview(amount, endDate, { frequency, direction, skipWeekends });
+  }
+
+  if (!checkDuplicates || !dbConnection) {
+    return getSplitPreview(amount, endDate, { frequency, direction, skipWeekends });
+  }
+
+  const totalSplits = Math.ceil(amount / CASH_LIMIT_PER_DAY);
+  const splitDates = await findAvailableCashDates(
+    endDate,
+    totalSplits,
+    frequency,
+    direction,
+    dbConnection,
+    partyFilter
+  );
+
+  let remainingAmount = amount;
+  return splitDates.map((splitDate, idx) => {
+    const splitAmount = Math.min(remainingAmount, CASH_LIMIT_PER_DAY);
+    remainingAmount -= splitAmount;
+    const dayOfWeek = splitDate.getDay();
+    return {
+      date: new Date(splitDate),
+      dateString: splitDate.toLocaleDateString('en-IN'),
+      amount: splitAmount,
+      sequence: idx + 1,
+      total: totalSplits,
+      isWeekend: dayOfWeek === 0 || dayOfWeek === 6,
+      dayName: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][dayOfWeek]
+    };
+  });
+};
+
+/**
  * Calculate total days required for cash payment
  * @param {Number} amount - Total amount
  * @returns {Number} Number of days required
@@ -312,6 +383,7 @@ export {
   splitCashPayment,
   requiresCashSplitting,
   getSplitPreview,
+  getDetailedSplitPreview,
   calculateDaysRequired,
   getComplianceMessage,
   validateCashTransaction,

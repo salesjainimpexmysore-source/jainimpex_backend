@@ -14,7 +14,8 @@ dotenv.config();
 const COMPANY_DB_MAP = {
   'jain-impex': process.env.MONGO_DB_JAINIMPEX || 'JainImpexCRM',
   'ridhi': process.env.MONGO_DB_RIDHI || 'ridhi_crm',
-  'shree-jain-impex': process.env.MONGO_DB_SHREEJAIN || 'shreejain_crm'
+  'shree-jain-impex': process.env.MONGO_DB_SHREEJAIN || 'shreejain_crm',
+  'vinod-personal': process.env.MONGO_DB_VINOD_PERSONAL || 'vinod_personal_crm'
 };
 
 // Store database connections

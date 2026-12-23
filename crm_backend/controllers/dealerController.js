@@ -434,6 +434,12 @@ export const createDealer = async (req, res) => {
       await updateRouteDealerCount(req.dbConnection, routeId);
     }
 
+    try {
+      const { notifyNewDealer } = await import('../services/adminNotificationService.js');
+      const company = req.company || req.headers['x-company'];
+      notifyNewDealer(dealer.name, dealer.code, company);
+    } catch { /* non-blocking */ }
+
     res.status(201).json({
       success: true,
       message: "Dealer created successfully",

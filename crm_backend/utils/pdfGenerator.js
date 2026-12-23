@@ -520,12 +520,14 @@ const COMPANY_DISPLAY_NAMES = {
   'jain-impex': 'Jain Impex',
   'ridhi': 'Ridhi Build Mart',
   'shree-jain-impex': 'Shree Jain Impex',
+  'vinod-personal': 'Vinod Personal',
 };
 
 const COMPANY_LOGO_FILES = {
   'jain-impex': 'logo.jpeg',
   'ridhi': 'ridhi-logo.png',
   'shree-jain-impex': 'shree-jain-impex-logo.png',
+  'vinod-personal': 'vp-logo.png',
 };
 
 const fmtPdfAmt = (amount) => {

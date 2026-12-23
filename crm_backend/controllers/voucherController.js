@@ -17,6 +17,8 @@ import {
   splitCashPayment, 
   requiresCashSplitting, 
   getSplitPreview,
+  getDetailedSplitPreview,
+  findAvailableCashDates,
   validateCashTransaction 
 } from '../services/cashSplittingService.js';
 
@@ -158,14 +160,44 @@ export const createReceiptVoucher = async (req, res) => {
           message: 'A stable Idempotency-Key of 16-100 letters, numbers, dots, colons, underscores, or hyphens is required',
         });
       }
-      const splitPreview = needsSplitting
-        ? getSplitPreview(normalizedTotalAmount, new Date(voucherDate), {
-            frequency: splitFrequency || 1,
-            direction: splitDirection || 'backward',
+      let splitEntries;
+      if (needsSplitting) {
+        const parsedFrequency = Math.max(1, parseInt(splitFrequency, 10) || 1);
+        const parsedDirection = splitDirection || 'backward';
+        if (checkDuplicates !== false) {
+          const totalSplits = Math.ceil(normalizedTotalAmount / 10000);
+          const availableDates = await findAvailableCashDates(
+            new Date(voucherDate),
+            totalSplits,
+            parsedFrequency,
+            parsedDirection,
+            req.dbConnection,
+            { partyType, partyId, partyName }
+          );
+          if (availableDates.length < totalSplits) {
+            return res.status(400).json({
+              success: false,
+              message: `Could not find ${totalSplits} available dates. Only ${availableDates.length} dates available. Please choose different dates or frequency.`
+            });
+          }
+          let remaining = normalizedTotalAmount;
+          splitEntries = availableDates.map((date, idx) => {
+            const amount = Math.min(remaining, 10000);
+            remaining -= amount;
+            return { date, amount, sequence: idx + 1, total: totalSplits };
+          });
+        } else {
+          splitEntries = getSplitPreview(normalizedTotalAmount, new Date(voucherDate), {
+            frequency: parsedFrequency,
+            direction: parsedDirection,
             skipWeekends: false
-          })
-        : [{ date: new Date(voucherDate), amount: normalizedTotalAmount }];
-      const tenders = splitPreview.map((split) => ({
+          });
+        }
+      } else {
+        splitEntries = [{ date: new Date(voucherDate), amount: normalizedTotalAmount, sequence: 1, total: 1 }];
+      }
+
+      const tenders = splitEntries.map((split, idx) => ({
         mode: transactionMode,
         amount: split.amount,
         date: split.date,
@@ -175,7 +207,18 @@ export const createReceiptVoucher = async (req, res) => {
         chequeBank: req.body.chequeBank || 'Not Provided',
         upiTransactionId,
         referenceNumber,
-        narration
+        narration: needsSplitting
+          ? `${narration || ''} [Auto-split ${idx + 1}/${splitEntries.length}]`.trim()
+          : narration,
+        isCashSplit: needsSplitting,
+        splitSequence: needsSplitting ? idx + 1 : null,
+        totalSplits: needsSplitting ? splitEntries.length : null,
+        originalAmount: needsSplitting ? normalizedTotalAmount : null,
+        splitDirection: needsSplitting ? (splitDirection || 'backward') : null,
+        splitFrequency: needsSplitting ? Math.max(1, parseInt(splitFrequency, 10) || 1) : null,
+        splitReason: needsSplitting
+          ? `Cash limit compliance (₹10,000/day) - Split ${idx + 1} of ${splitEntries.length} [${splitDirection || 'backward'}, ${Math.max(1, parseInt(splitFrequency, 10) || 1)}-day interval]`
+          : null,
       }));
       const result = await postDealerReceipt({
         dbConnection: req.dbConnection,
@@ -208,6 +251,14 @@ export const createReceiptVoucher = async (req, res) => {
       });
     }
     
+    // Validate party selection for Supplier receipts (Dealer is validated in canonical block above)
+    if (partyType === 'Supplier' && !partyId) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please select a valid Supplier from the dropdown list (or choose Party Type "Other" for Suspense).'
+      });
+    }
+
     // Prepare voucher data
     const voucherData = {
       voucherType: 'Receipt',
@@ -424,6 +475,13 @@ export const createPaymentVoucher = async (req, res) => {
       });
     }
 
+    if (['Dealer', 'Supplier'].includes(partyType) && !partyId) {
+      return res.status(400).json({
+        success: false,
+        message: `Please select a valid ${partyType} from the dropdown list (or choose Party Type "Other" for Suspense).`
+      });
+    }
+
     // Block posting into a closed financial year
     await assertPeriodOpen(req.dbConnection, voucherDate, 'payment voucher');
     
@@ -440,7 +498,11 @@ export const createPaymentVoucher = async (req, res) => {
     const needsSplitting = requiresCashSplitting(transactionMode, totalAmount);
     
     if (needsSplitting && !confirmSplit) {
-      const splitPreview = getSplitPreview(totalAmount, new Date(voucherDate));
+      const splitPreview = getSplitPreview(totalAmount, new Date(voucherDate), {
+        frequency: req.body.splitFrequency || 1,
+        direction: req.body.splitDirection || 'backward',
+        skipWeekends: false
+      });
       
       return res.status(200).json({
         success: true,
@@ -714,6 +776,7 @@ export const getVouchers = async (req, res) => {
       partyType,
       partyId,
       transactionMode,
+      includeCashContra,
       bankAccount,
       startDate,
       endDate,
@@ -728,7 +791,18 @@ export const getVouchers = async (req, res) => {
     if (voucherType) query.voucherType = voucherType;
     if (partyType) query.partyType = partyType;
     if (partyId) query.partyId = partyId;
-    if (transactionMode) query.transactionMode = transactionMode;
+    if (transactionMode === 'Cash' && String(includeCashContra) === 'true') {
+      query.$and = query.$and || [];
+      query.$and.push({
+        $or: [
+          { transactionMode: 'Cash' },
+          { voucherType: 'Contra', 'contraDetails.fromAccount.accountType': 'Cash' },
+          { voucherType: 'Contra', 'contraDetails.toAccount.accountType': 'Cash' }
+        ]
+      });
+    } else if (transactionMode) {
+      query.transactionMode = transactionMode;
+    }
     if (bankAccount) {
       query.$and = query.$and || [];
       query.$and.push({
@@ -1129,6 +1203,12 @@ export const cancelVoucher = async (req, res) => {
       reason: cancelReason,
     });
 
+    try {
+      const { notifyVoucherCancelled } = await import('../services/adminNotificationService.js');
+      const company = req.company || req.headers['x-company'];
+      notifyVoucherCancelled(voucher.voucherNumber, voucher.voucherType, voucher.totalAmount, cancelReason, company);
+    } catch { /* non-blocking */ }
+
     return res.status(200).json({
       success: true,
       message: 'Voucher cancelled successfully',
@@ -1473,7 +1553,16 @@ export const purgeCancelledVoucher = async (req, res) => {
  */
 export const getCashSplitPreview = async (req, res) => {
   try {
-    const { amount, startDate } = req.query;
+    const {
+      amount,
+      startDate,
+      direction = 'backward',
+      frequency = 1,
+      checkDuplicates = 'true',
+      partyType,
+      partyId,
+      partyName
+    } = req.query;
     
     if (!amount) {
       return res.status(400).json({
@@ -1482,9 +1571,16 @@ export const getCashSplitPreview = async (req, res) => {
       });
     }
     
-    const preview = getSplitPreview(
+    const preview = await getDetailedSplitPreview(
       parseFloat(amount),
-      startDate ? new Date(startDate) : new Date()
+      startDate ? new Date(startDate) : new Date(),
+      {
+        direction,
+        frequency: Math.max(1, parseInt(frequency, 10) || 1),
+        checkDuplicates: checkDuplicates !== 'false' && checkDuplicates !== false,
+        dbConnection: req.dbConnection,
+        partyFilter: { partyType, partyId, partyName }
+      }
     );
     
     res.status(200).json({

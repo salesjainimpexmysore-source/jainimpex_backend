@@ -1,5 +1,5 @@
 import admin from 'firebase-admin';
-import { readFileSync, existsSync } from 'fs';
+import { readFileSync, existsSync, readdirSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 
@@ -23,11 +23,18 @@ const initFirebase = () => {
       }
     } else {
       // Option 2: Local file (for development)
+      const backendDir = join(__dirname, '..');
       const keyPaths = [
-        join(__dirname, '../firebase-service-account.json'),
-        join(__dirname, '../jain-impex-firebase-adminsdk-fbsvc-781243a615.json'),
+        join(backendDir, 'firebase-service-account.json'),
+        join(backendDir, 'jain-impex-firebase-adminsdk-fbsvc-781243a615.json'),
       ];
-      const keyPath = keyPaths.find(p => existsSync(p));
+      let keyPath = keyPaths.find(p => existsSync(p));
+      if (!keyPath && existsSync(backendDir)) {
+        const dynamicKey = readdirSync(backendDir).find(
+          (f) => f.includes('firebase-adminsdk') && f.endsWith('.json')
+        );
+        if (dynamicKey) keyPath = join(backendDir, dynamicKey);
+      }
       if (!keyPath) {
         console.warn('⚠️  Firebase: no service account found (env var or file). Push notifications disabled.');
         return null;

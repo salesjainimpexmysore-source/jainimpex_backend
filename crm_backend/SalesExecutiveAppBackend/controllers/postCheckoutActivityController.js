@@ -66,19 +66,40 @@ export const logPostCheckoutActivity = async (req, res) => {
 // @access  Private (Admin)
 export const getPostCheckoutActivities = async (req, res) => {
   try {
-    const { PostCheckoutActivity } = getModels(req);
-    const { userId, startDate, endDate, page = 1, limit = 50 } = req.query;
+    const { PostCheckoutActivity, User } = getModels(req);
+    const masterConn = getCompanyConnection(ATTENDANCE_MASTER_COMPANY);
+    const MasterUser = masterConn.models.User || masterConn.model('User', userSchema);
+    const { userId, search, locationStatus, startDate, endDate, page = 1, limit = 50 } = req.query;
 
     const filter = {};
 
-    if (userId) {
+    if (userId && userId !== 'all') {
       filter.user = userId;
+    } else if (search && search.trim()) {
+      const regex = new RegExp(search.trim(), 'i');
+      const matchedUsers = await MasterUser.find({
+        $or: [{ name: regex }, { phone: regex }],
+      }).select('_id').lean();
+      filter.user = { $in: matchedUsers.map((u) => u._id) };
+    }
+
+    if (locationStatus === 'with_location') {
+      filter['location.coordinates'] = { $ne: [0, 0] };
+    } else if (locationStatus === 'without_location') {
+      filter.$or = [
+        { location: { $exists: false } },
+        { 'location.coordinates': [0, 0] },
+      ];
     }
 
     // Date range filter
     if (startDate || endDate) {
       filter.openedAt = {};
-      if (startDate) filter.openedAt.$gte = new Date(startDate);
+      if (startDate) {
+        const start = new Date(startDate);
+        start.setHours(0, 0, 0, 0);
+        filter.openedAt.$gte = start;
+      }
       if (endDate) {
         const end = new Date(endDate);
         end.setHours(23, 59, 59, 999);
@@ -93,24 +114,44 @@ export const getPostCheckoutActivities = async (req, res) => {
       filter.openedAt = { $gte: todayStart, $lte: todayEnd };
     }
 
-    const skip = (parseInt(page) - 1) * parseInt(limit);
+    const pageNum = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.min(200, Math.max(1, parseInt(limit, 10) || 50));
+    const skip = (pageNum - 1) * limitNum;
 
-    const [activities, total] = await Promise.all([
+    const [rawActivities, total, salesExecutives] = await Promise.all([
       PostCheckoutActivity.find(filter)
         .sort({ openedAt: -1 })
         .skip(skip)
-        .limit(parseInt(limit))
-        .populate('user', 'name phone email role')
+        .limit(limitNum)
         .lean(),
       PostCheckoutActivity.countDocuments(filter),
+      MasterUser.find({ role: 'sales_executive' })
+        .select('name phone email role')
+        .sort({ name: 1 })
+        .lean(),
     ]);
+
+    const userIds = [...new Set(rawActivities.map((a) => String(a.user)).filter(Boolean))];
+    const [masterUsers, companyUsers] = await Promise.all([
+      userIds.length ? MasterUser.find({ _id: { $in: userIds } }).select('name phone email role').lean() : [],
+      userIds.length && User ? User.find({ _id: { $in: userIds } }).select('name phone email role').lean() : [],
+    ]);
+    const userMap = new Map();
+    companyUsers.forEach((u) => userMap.set(String(u._id), u));
+    masterUsers.forEach((u) => userMap.set(String(u._id), u));
+
+    const activities = rawActivities.map((a) => ({
+      ...a,
+      user: userMap.get(String(a.user)) || { _id: a.user, name: 'Unknown', phone: '' },
+    }));
 
     res.status(200).json({
       success: true,
       activities,
+      salesExecutives,
       total,
-      page: parseInt(page),
-      totalPages: Math.ceil(total / parseInt(limit)),
+      page: pageNum,
+      totalPages: Math.max(1, Math.ceil(total / limitNum)),
     });
   } catch (error) {
     console.error('Get post-checkout activities error:', error);

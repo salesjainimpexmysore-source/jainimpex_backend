@@ -39,11 +39,16 @@ const ensureFirebase = () => {
  * @param {string} [opts.company] - If set, only write to this company. Otherwise all.
  * @param {object} [opts.data] - Extra metadata (orderId, employeeName, etc.)
  */
-export const sendAdminNotification = async ({ type, title, message, priority = 'medium', company = null, data = {} }) => {
+export const sendAdminNotification = async ({ type, title, message, priority = 'medium', company = null, allowBroadcast = false, data = {} }) => {
   try {
     ensureFirebase();
     if (!admin.apps.length) {
       console.warn('⚠️ Firebase not initialized — admin notification skipped');
+      return;
+    }
+
+    if (!company && !allowBroadcast) {
+      console.warn(`⚠️ Admin notification "${title}" skipped — missing company identifier (prevents cross-company leak)`);
       return;
     }
 
@@ -55,6 +60,7 @@ export const sendAdminNotification = async ({ type, title, message, priority = '
       priority,
       read: false,
       createdAt: Date.now(),
+      company: company || 'all',
       ...data,
     };
 
@@ -201,5 +207,65 @@ export const notifyTurnoverAchieved = ({ supplierName, targetName, achievements 
     data: { supplierName, targetName, turnoverId, achievementsCount: achievements.length },
   });
 };
+
+export const notifyNewOrderRequest = (company, { dealerName, orderNumber, amount }) =>
+  sendAdminNotification({
+    type: 'order_request',
+    title: 'New Dealer App Order',
+    message: `${dealerName || 'Dealer'} placed order ${orderNumber || ''}${amount ? ` for ₹${Math.round(Number(amount)).toLocaleString('en-IN')}` : ''}`,
+    priority: 'high',
+    company,
+    data: { dealerName, orderNumber, amount },
+  });
+
+export const notifyNewSalesOrder = (company, { salesExecutive, dealerName, orderNumber, amount }) =>
+  sendAdminNotification({
+    type: 'sales_order',
+    title: 'New SE Sales Order',
+    message: `${salesExecutive || 'SE'} created order ${orderNumber || ''} for ${dealerName || 'Dealer'}${amount ? ` (₹${Math.round(Number(amount)).toLocaleString('en-IN')})` : ''}`,
+    priority: 'medium',
+    company,
+    data: { salesExecutive, dealerName, orderNumber, amount },
+  });
+
+export const notifyNewDealer = (dealerName, dealerCode, company) =>
+  sendAdminNotification({
+    type: 'new_dealer',
+    title: 'New Dealer Registered',
+    message: `Dealer ${dealerName}${dealerCode ? ` (${dealerCode})` : ''} has been added`,
+    priority: 'medium',
+    company,
+    data: { dealerName, dealerCode },
+  });
+
+export const notifyChequeStatus = (chequeNo, status, dealerName, amount, company, reason = '') =>
+  sendAdminNotification({
+    type: status === 'Bounced' ? 'cheque_bounced' : 'cheque_update',
+    title: status === 'Bounced' ? 'Cheque Bounced' : `Cheque ${status}`,
+    message: `Cheque ${chequeNo || ''} (${dealerName || 'Dealer'}, ₹${Math.round(Number(amount) || 0).toLocaleString('en-IN')}) marked ${status}${reason ? `: ${reason}` : ''}`,
+    priority: status === 'Bounced' ? 'high' : 'medium',
+    company,
+    data: { chequeNo, status, dealerName, amount, reason },
+  });
+
+export const notifyDiscountPendingApproval = (discountName, targetType, company) =>
+  sendAdminNotification({
+    type: 'discount_approval',
+    title: 'Discount Pending Approval',
+    message: `"${discountName}" (${targetType}) is waiting for Super Admin approval`,
+    priority: 'medium',
+    company,
+    data: { discountName, targetType, visibleToRoles: ['super_admin'] },
+  });
+
+export const notifyVoucherCancelled = (voucherNumber, voucherType, amount, reason, company) =>
+  sendAdminNotification({
+    type: 'voucher_cancelled',
+    title: `${voucherType} Voucher Cancelled`,
+    message: `${voucherNumber} (₹${Math.round(Number(amount) || 0).toLocaleString('en-IN')}) was cancelled${reason ? `: ${reason}` : ''}`,
+    priority: 'high',
+    company,
+    data: { voucherNumber, voucherType, amount, reason, visibleToRoles: ['super_admin'] },
+  });
 
 export default sendAdminNotification;

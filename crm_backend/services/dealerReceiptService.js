@@ -120,6 +120,13 @@ const canonicalizeTender = (tender, index, defaultDate) => {
     upiTransactionId: String(tender?.upiTransactionId || tender?.transactionId || '').trim(),
     cheque,
     narration: String(tender?.narration || '').trim(),
+    isCashSplit: Boolean(tender?.isCashSplit),
+    splitSequence: tender?.splitSequence ?? null,
+    totalSplits: tender?.totalSplits ?? null,
+    originalAmount: tender?.originalAmount ?? null,
+    splitDirection: tender?.splitDirection || null,
+    splitFrequency: tender?.splitFrequency ?? null,
+    splitReason: tender?.splitReason || null,
   };
 };
 
@@ -372,6 +379,14 @@ export const postDealerReceipt = async ({
         narration: tender.narration || narration,
         notes,
         status: 'Posted',
+        isCashSplit: tender.isCashSplit,
+        parentVoucherId: tender.isCashSplit && sequence > 1 && vouchers[0] ? vouchers[0]._id : null,
+        splitSequence: tender.splitSequence,
+        totalSplits: tender.totalSplits,
+        originalAmount: tender.originalAmount,
+        splitDirection: tender.splitDirection,
+        splitFrequency: tender.splitFrequency,
+        splitReason: tender.splitReason,
         sourceType,
         sourceId: String(sourceId),
         sourceSequence: sequence,

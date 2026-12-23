@@ -85,6 +85,8 @@ export const createBankAccount = async (req, res) => {
       ifscCode,
       accountType,
       openingBalance,
+      sanctionedLimit,
+      interestRate,
       isPrimary,
       notes
     } = req.body;
@@ -116,6 +118,8 @@ export const createBankAccount = async (req, res) => {
       accountType: accountType || 'Current',
       openingBalance: openingBalance || 0,
       currentBalance: openingBalance || 0,
+      sanctionedLimit: ['CC', 'OD'].includes(accountType) ? (Number(sanctionedLimit) || 0) : 0,
+      interestRate: ['CC', 'OD'].includes(accountType) ? (Number(interestRate) || 0) : 0,
       isPrimary: isPrimary || false,
       notes
     });
@@ -151,6 +155,8 @@ export const updateBankAccount = async (req, res) => {
       branchName,
       ifscCode,
       accountType,
+      sanctionedLimit,
+      interestRate,
       isPrimary,
       isActive,
       notes
@@ -171,6 +177,8 @@ export const updateBankAccount = async (req, res) => {
     if (branchName !== undefined) bankAccount.branchName = branchName;
     if (ifscCode !== undefined) bankAccount.ifscCode = ifscCode;
     if (accountType) bankAccount.accountType = accountType;
+    if (sanctionedLimit !== undefined) bankAccount.sanctionedLimit = ['CC', 'OD'].includes(accountType || bankAccount.accountType) ? (Number(sanctionedLimit) || 0) : 0;
+    if (interestRate !== undefined) bankAccount.interestRate = ['CC', 'OD'].includes(accountType || bankAccount.accountType) ? (Number(interestRate) || 0) : 0;
     if (isPrimary !== undefined) bankAccount.isPrimary = isPrimary;
     if (isActive !== undefined) bankAccount.isActive = isActive;
     if (notes !== undefined) bankAccount.notes = notes;

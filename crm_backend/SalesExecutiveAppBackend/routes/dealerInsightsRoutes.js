@@ -5,11 +5,11 @@ import protectAdmin from '../middleware/protectAdmin.js';
 
 const router = express.Router();
 
-// Mobile app routes (Sales Executive)
-router.get('/:dealerId',             protect, dealerInsightsController.getDealerInsights);
-router.get('/:dealerId/profile',     protect, dealerInsightsController.getDealerProfile);
-router.get('/:dealerId/outstanding', protect, dealerInsightsController.getOutstandingSummary);
-router.get('/:dealerId/ageing',      protect, dealerInsightsController.getAgeingAnalysis);
+// Routes (accessible by both Sales Executives and Admin/HR CRM)
+router.get('/:dealerId',             protectAdmin, dealerInsightsController.getDealerInsights);
+router.get('/:dealerId/profile',     protectAdmin, dealerInsightsController.getDealerProfile);
+router.get('/:dealerId/outstanding', protectAdmin, dealerInsightsController.getOutstandingSummary);
+router.get('/:dealerId/ageing',      protectAdmin, dealerInsightsController.getAgeingAnalysis);
 
 // Admin routes (Web CRM) - for future use
 // router.post('/scheme', protectAdmin, dealerInsightsController.createScheme);

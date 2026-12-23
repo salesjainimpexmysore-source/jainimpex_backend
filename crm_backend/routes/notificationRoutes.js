@@ -4,12 +4,14 @@ import {
   createDealerNotification
 } from '../controllers/notificationController.js';
 import { protect } from '../middleware/authMiddleware.js';
+import { attachCompanyDB } from '../middleware/companyMiddleware.js';
 import { logActivity } from '../middleware/activityLogMiddleware.js';
 
 const router = express.Router();
 
-// All routes are protected
+// All routes are protected & company-scoped
 router.use(protect);
+router.use(attachCompanyDB);
 
 // Create notification (general)
 router.post('/', logActivity("Notifications", "Created notification", "CREATE"), createNotification);

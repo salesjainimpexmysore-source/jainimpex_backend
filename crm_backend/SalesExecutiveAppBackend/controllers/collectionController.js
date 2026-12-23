@@ -122,7 +122,7 @@ export const getMyCollections = async (req, res) => {
     const skip = (page - 1) * limit;
     const collections = await Collection.find(query)
       .populate('dealer', 'name code')
-      .select('collectionNumber dealer dealerName amount paymentMode bankName collectionDate status receiptImage')
+      .select('collectionNumber dealer dealerName dealerCode amount paymentMode bankName chequeNumber transactionId collectionDate status receiptImage rejectionReason')
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(parseInt(limit))

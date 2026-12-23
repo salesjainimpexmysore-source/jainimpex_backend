@@ -125,7 +125,12 @@ export const updateRecommendation = async (req, res) => {
   try {
     const { ProductRecommendation } = getModels(req.dbConnection);
     const { id } = req.params;
-    const updates = req.body;
+    const { dealerId, productId, ...rest } = req.body;
+    const updates = {
+      ...rest,
+      ...(dealerId ? { dealer: dealerId } : {}),
+      ...(productId ? { product: productId } : {}),
+    };
     
     const recommendation = await ProductRecommendation.findByIdAndUpdate(
       id,

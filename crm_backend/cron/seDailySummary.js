@@ -246,8 +246,8 @@ const runDailySummary = async (targetDate = null) => {
           .lean();
 
         for (const se of execs) {
-          const key = se._id.toString();
-          if (!seMap.has(key)) {
+          const key = se.phone || se._id.toString();
+          if (!seMap.has(key) || company === MASTER_COMPANY) {
             seMap.set(key, { _id: se._id, name: se.name, phone: se.phone });
           }
         }

@@ -62,7 +62,7 @@ export const validateCompanyParam = (req, res, next) => {
   if (!isValidCompany(company)) {
     return res.status(400).json({
       success: false,
-      message: `Invalid company identifier: ${company}. Valid options: jain-impex, ridhi, shree-jain-impex`
+      message: `Invalid company identifier: ${company}. Valid options: jain-impex, ridhi, shree-jain-impex, vinod-personal`
     });
   }
 

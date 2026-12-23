@@ -39,6 +39,16 @@ const bankAccountSchema = new mongoose.Schema({
     type: Number,
     default: 0
   },
+  sanctionedLimit: {
+    type: Number,
+    default: 0,
+    min: 0
+  },
+  interestRate: {
+    type: Number,
+    default: 0,
+    min: 0
+  },
   openingDate: {
     type: Date,
     default: Date.now
