@@ -25,9 +25,10 @@ const requireUserManagement = async (req, res, next) => {
       return next();
     }
     
-    // Check if user has users.manage or user.management permission
+    // Check if user has user management or system management permission
     const hasPermission = req.user.permissions?.includes('users.manage') || 
                          req.user.permissions?.includes('user.management') ||
+                         req.user.permissions?.includes('system.management') ||
                          req.user.permissions?.includes('*');
     
     if (!hasPermission) {

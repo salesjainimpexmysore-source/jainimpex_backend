@@ -18,10 +18,11 @@ const initFirebase = () => {
         serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
         console.log('✅ Firebase: using service account from environment variable');
       } catch (parseErr) {
-        console.error('❌ FIREBASE_SERVICE_ACCOUNT env var is not valid JSON:', parseErr.message);
-        return null;
+        console.warn('⚠️ FIREBASE_SERVICE_ACCOUNT env var is not valid JSON, falling back to local key file:', parseErr.message);
       }
-    } else {
+    }
+
+    if (!serviceAccount) {
       // Option 2: Local file (for development)
       const backendDir = join(__dirname, '..');
       const keyPaths = [

@@ -68,7 +68,9 @@ export const sendAdminNotification = async ({ type, title, message, priority = '
     for (const c of companies) {
       try {
         await db.ref(`/notifications/${c}`).push(notif);
-      } catch (e) { /* silent */ }
+      } catch (e) {
+        console.error(`adminNotification RTDB write error (${c}):`, e.message);
+      }
     }
   } catch (e) {
     console.error('adminNotification error:', e.message);
