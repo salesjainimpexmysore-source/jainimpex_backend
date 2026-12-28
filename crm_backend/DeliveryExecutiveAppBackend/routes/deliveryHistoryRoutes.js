@@ -6,20 +6,20 @@ import {
   getDeliveryById,
 } from '../controllers/deliveryHistoryController.js';
 import { protect } from '../middleware/protect.js';
+import { protect as protectAdmin } from '../../middleware/authMiddleware.js';
 import { attachDeModels } from '../middleware/deCompanyMiddleware.js';
 
-// Admin/Web routes (no protect for admin access - handled by main server)
-// Must come before parameterized routes
-router.get('/all', attachDeModels, getDeliveryHistory);
-router.get('/stats/all', attachDeModels, getDeliveryHistoryStats);
+// Admin/Web routes - must come before parameterized routes
+router.get('/all', protectAdmin, attachDeModels, getDeliveryHistory);
+router.get('/stats/all', protectAdmin, attachDeModels, getDeliveryHistoryStats);
 
 // Mobile App routes (protected) - must come before parameterized routes
-router.get('/history', protect, getDeliveryHistory); // Mobile app uses /deliveries/history
-router.get('/stats', protect, getDeliveryHistoryStats);
-router.get('/', protect, getDeliveryHistory);
+router.get('/history', protect, attachDeModels, getDeliveryHistory); // Mobile app uses /deliveries/history
+router.get('/stats', protect, attachDeModels, getDeliveryHistoryStats);
+router.get('/', protect, attachDeModels, getDeliveryHistory);
 
 // Parameterized routes (must come last)
-router.get('/:deliveryId', protect, getDeliveryById);
+router.get('/:deliveryId', protect, attachDeModels, getDeliveryById);
 
 export default router;
 

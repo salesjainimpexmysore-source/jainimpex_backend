@@ -4,6 +4,7 @@ import SalesOrder from '../../models/SalesOrder.js';
 import { dealerInvoiceSchema } from '../../models/DealerInvoice.js';
 import { postDealerReceipt, createReceiptError } from '../../services/dealerReceiptService.js';
 import { allocateVoucherBatch } from '../../controllers/paymentAllocationController.js';
+import { uploadToCloudinary } from '../../utils/mediaStorage.js';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
@@ -122,19 +123,30 @@ export const createPayment = async (req, res) => {
       }
     }
 
+    const uploadPaymentFile = async (file) => {
+      const uploaded = await uploadToCloudinary(file, {
+        folder: 'de_payments',
+        localDir: 'payments',
+        maxWidth: 1080,
+        maxHeight: 1080,
+        quality: 78,
+      });
+      return uploaded.url;
+    };
+
     // Handle file uploads
-    const receiptImage = req.files?.receiptImage?.[0] 
-      ? `/uploads/payments/${req.files.receiptImage[0].filename}` 
+    const receiptImage = req.files?.receiptImage?.[0]
+      ? await uploadPaymentFile(req.files.receiptImage[0])
       : null;
 
     // Handle cheque images
     const chequeImages = req.files?.chequeImages || [];
     if (parsedChequeDetails.length > 0 && chequeImages.length > 0) {
-      parsedChequeDetails.forEach((cheque, index) => {
+      for (let index = 0; index < parsedChequeDetails.length; index++) {
         if (chequeImages[index]) {
-          cheque.chequeImage = `/uploads/payments/${chequeImages[index].filename}`;
+          parsedChequeDetails[index].chequeImage = await uploadPaymentFile(chequeImages[index]);
         }
-      });
+      }
     }
 
     // Parse UPI details if provided
@@ -147,7 +159,7 @@ export const createPayment = async (req, res) => {
         
         // Add screenshot URL if uploaded
         if (req.files?.upiScreenshot?.[0]) {
-          parsedUpiDetails.screenshot = `/uploads/payments/${req.files.upiScreenshot[0].filename}`;
+          parsedUpiDetails.screenshot = await uploadPaymentFile(req.files.upiScreenshot[0]);
         }
       } catch (e) {
         return res.status(400).json({
@@ -167,7 +179,7 @@ export const createPayment = async (req, res) => {
         
         // Add screenshot URL if uploaded
         if (req.files?.accountScreenshot?.[0]) {
-          parsedAccountDetails.screenshot = `/uploads/payments/${req.files.accountScreenshot[0].filename}`;
+          parsedAccountDetails.screenshot = await uploadPaymentFile(req.files.accountScreenshot[0]);
         }
       } catch (e) {
         return res.status(400).json({
@@ -341,11 +353,19 @@ export const getTodayPayments = async (req, res) => {
       .sort({ collectedAt: -1 })
       .lean();
 
-    // Calculate totals
+    // Calculate totals across all modes
     const totalCash = payments.reduce((sum, p) => sum + (p.cashAmount || 0), 0);
-    const totalCheque = payments.reduce((sum, p) => 
+    const totalCheque = payments.reduce((sum, p) =>
       sum + (p.chequeDetails?.reduce((s, c) => s + (c.amount || 0), 0) || 0), 0);
+    const totalUpi = payments.reduce((sum, p) => sum + (p.upiDetails?.amount || 0), 0);
+    const totalAccount = payments.reduce((sum, p) => sum + (p.accountDetails?.amount || 0), 0);
     const totalAmount = payments.reduce((sum, p) => sum + (p.totalAmount || 0), 0);
+    const verifiedAmount = payments
+      .filter((p) => p.verificationStatus === 'verified')
+      .reduce((sum, p) => sum + (p.totalAmount || 0), 0);
+    const pendingAmount = payments
+      .filter((p) => p.verificationStatus !== 'verified' && p.verificationStatus !== 'rejected')
+      .reduce((sum, p) => sum + (p.totalAmount || 0), 0);
 
     res.json({
       success: true,
@@ -354,7 +374,11 @@ export const getTodayPayments = async (req, res) => {
         totalPayments: payments.length,
         totalCash,
         totalCheque,
-        totalAmount
+        totalUpi,
+        totalAccount,
+        totalAmount,
+        verifiedAmount,
+        pendingAmount,
       }
     });
   } catch (error) {
@@ -676,23 +700,23 @@ export const getAllCollections = async (req, res) => {
       }
     }
 
-    const skip = (parseInt(page) - 1) * parseInt(limit);
+    const pageNum = parseInt(page) || 1;
+    const limitNum = parseInt(limit) || 50;
+    const skip = (pageNum - 1) * limitNum;
 
-    let payments = await DeliveryPayment.find(query)
+    let allPayments = await DeliveryPayment.find(query)
       .populate('deliveryExecutive', 'name empId phone')
       .populate('dealer', 'name code phone address')
       .populate('salesOrder', 'orderNumber totalAmount orderDate')
       .populate('deliveryAssignment', 'status deliverySequence')
       .populate('verifiedBy', 'name')
       .sort({ collectedAt: -1 })
-      .skip(skip)
-      .limit(parseInt(limit))
       .lean();
 
-    // Search filter
+    // Search filter before pagination & summary
     if (search) {
       const searchLower = search.toLowerCase();
-      payments = payments.filter(payment => 
+      allPayments = allPayments.filter(payment =>
         payment.salesOrder?.orderNumber?.toLowerCase().includes(searchLower) ||
         payment.dealer?.name?.toLowerCase().includes(searchLower) ||
         payment.dealer?.code?.toLowerCase().includes(searchLower) ||
@@ -700,13 +724,17 @@ export const getAllCollections = async (req, res) => {
       );
     }
 
-    const total = await DeliveryPayment.countDocuments(query);
+    const total = allPayments.length;
+    const payments = allPayments.slice(skip, skip + limitNum);
 
-    // Calculate summary
-    const totalCash = payments.reduce((sum, p) => sum + (p.cashAmount || 0), 0);
-    const totalCheque = payments.reduce((sum, p) => 
+    // Calculate summary across all matching payments
+    const totalCash = allPayments.reduce((sum, p) => sum + (p.cashAmount || 0), 0);
+    const totalCheque = allPayments.reduce((sum, p) =>
       sum + (p.chequeDetails?.reduce((s, c) => s + (c.amount || 0), 0) || 0), 0);
-    const totalAmount = payments.reduce((sum, p) => sum + (p.totalAmount || 0), 0);
+    const totalUpi = allPayments.reduce((sum, p) => sum + (p.upiDetails?.amount || 0), 0);
+    const totalAccount = allPayments.reduce((sum, p) => sum + (p.accountDetails?.amount || 0), 0);
+    const totalAmount = allPayments.reduce((sum, p) => sum + (p.totalAmount || 0), 0);
+    const pendingCount = allPayments.filter((p) => p.verificationStatus === 'pending').length;
 
     res.json({
       success: true,
@@ -714,14 +742,17 @@ export const getAllCollections = async (req, res) => {
       summary: {
         totalCash,
         totalCheque,
+        totalUpi,
+        totalAccount,
         totalAmount,
-        totalPayments: payments.length
+        totalPayments: total,
+        pendingCount,
       },
       pagination: {
         total,
-        page: parseInt(page),
-        pages: Math.ceil(total / parseInt(limit)),
-        itemsPerPage: parseInt(limit)
+        page: pageNum,
+        pages: Math.ceil(total / limitNum),
+        itemsPerPage: limitNum
       }
     });
   } catch (error) {

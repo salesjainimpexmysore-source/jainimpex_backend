@@ -1,10 +1,13 @@
 import mongoose from 'mongoose';
+import PDFDocument from 'pdfkit';
+import { generateInvoicePDF }        from '../../utils/pdfGenerator.js';
 import { dealerSchema }                from '../../models/Dealer.js';
 import { dealerLedgerSchema }          from '../../models/DealerLedger.js';
 import { dealerInvoiceSchema }         from '../../models/DealerInvoice.js';
 import { dealerPaymentSchema }         from '../../models/DealerPayment.js';
 import { creditNoteSchema }            from '../../models/CreditNote.js';
 import { productSchema }               from '../../models/Product.js';
+import { salesOrderSchema }            from '../../models/SalesOrder.js';
 import { productRecommendationSchema } from '../../models/ProductRecommendation.js';
 import { regionSchema }                from '../../models/Region.js';
 import { routeSchema }                 from '../../models/Route.js';
@@ -23,6 +26,8 @@ const getModels = (conn) => ({
   DealerInvoice:         m(conn, 'DealerInvoice',         dealerInvoiceSchema),
   DealerPayment:         m(conn, 'DealerPayment',         dealerPaymentSchema),
   CreditNote:            m(conn, 'CreditNote',            creditNoteSchema),
+  Product:               m(conn, 'Product',               productSchema),
+  SalesOrder:            m(conn, 'SalesOrder',            salesOrderSchema),
   Product:               m(conn, 'Product',               productSchema),
   ProductRecommendation: m(conn, 'ProductRecommendation', productRecommendationSchema),
   Region:                m(conn, 'Region',                regionSchema),
@@ -432,5 +437,193 @@ export const getAgeingAnalysis = async (req, res) => {
   } catch (error) {
     console.error('Get ageing analysis error:', error);
     res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// ── GET /api/se/dealer-insights/:dealerId/invoices ────────────────────────────
+export const getDealerInvoices = async (req, res) => {
+  try {
+    const { dealerId } = req.params;
+    const limit = Math.min(parseInt(req.query.limit || '20', 10) || 20, 100);
+    const { DealerInvoice } = getModels(req.dbConnection);
+
+    const invoices = await DealerInvoice.find({
+      dealer: dealerId,
+      isDeleted: { $ne: true },
+    })
+      .select('invoiceNumber invoiceDate dueDate totalAmount paidAmount pendingAmount balanceAmount status paymentStatus dispatchDate')
+      .sort({ invoiceDate: -1, createdAt: -1 })
+      .limit(limit)
+      .lean();
+
+    const normalized = invoices.map((inv) => ({
+      ...inv,
+      balanceAmount: inv.pendingAmount ?? inv.balanceAmount ?? 0,
+    }));
+
+    res.json({ success: true, invoices: normalized });
+  } catch (error) {
+    console.error('Get dealer invoices error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// ── GET /api/se/dealer-insights/invoice/:invoiceId/pdf ────────────────────────
+export const downloadDealerInvoicePDF = async (req, res) => {
+  try {
+    const { invoiceId } = req.params;
+    const { DealerInvoice } = getModels(req.dbConnection);
+
+    const invoice = await DealerInvoice.findOne({
+      _id: invoiceId,
+      isDeleted: { $ne: true },
+    })
+      .populate('dealer', 'name code phone email address gst')
+      .populate('items.product', 'itemName productCode HSNCode unit')
+      .populate('salesOrder', 'orderNumber')
+      .lean();
+
+    if (!invoice) {
+      return res.status(404).json({ success: false, message: 'Invoice not found' });
+    }
+
+    const pdfBuffer = await generateInvoicePDF(invoice, { company: req.company });
+    const safeNumber = String(invoice.invoiceNumber || invoiceId).replace(/[^a-zA-Z0-9_-]/g, '_');
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="Invoice_${safeNumber}.pdf"`);
+    res.send(pdfBuffer);
+  } catch (error) {
+    console.error('Download dealer invoice PDF error:', error);
+    res.status(500).json({ success: false, message: error.message || 'Failed to generate invoice PDF' });
+  }
+};
+
+// ── GET /api/se/dealer-insights/:dealerId/ledger/pdf ──────────────────────────
+export const downloadDealerLedgerPDF = async (req, res) => {
+  try {
+    const { dealerId } = req.params;
+    const { startDate, endDate } = req.query;
+    const { Dealer, DealerLedger } = getModels(req.dbConnection);
+
+    const dealer = await Dealer.findById(dealerId).lean();
+    if (!dealer) {
+      return res.status(404).json({ success: false, message: 'Dealer not found' });
+    }
+
+    const companyNames = {
+      'jain-impex': 'JAIN IMPEX',
+      'ridhi': 'RIDHI BUILDING MATERIALS',
+      'shree-jain-impex': 'SHREE JAIN IMPEX',
+    };
+    const companyTitle = companyNames[req.company] || 'JAIN IMPEX';
+
+    const query = { dealer: dealerId, isDeleted: { $ne: true } };
+    if (startDate || endDate) {
+      query.entryDate = {};
+      if (startDate) query.entryDate.$gte = new Date(startDate);
+      if (endDate) {
+        const end = new Date(endDate);
+        end.setHours(23, 59, 59, 999);
+        query.entryDate.$lte = end;
+      }
+    }
+
+    const entries = await DealerLedger.find(query).sort({ entryDate: 1, createdAt: 1 }).lean();
+
+    let openingBalance = Number(dealer.openingBalance || 0);
+    if (startDate) {
+      const priorEntries = await DealerLedger.find({
+        dealer: dealerId,
+        isDeleted: { $ne: true },
+        entryDate: { $lt: new Date(startDate) },
+      }).lean();
+      priorEntries.forEach((e) => {
+        openingBalance += (e.debitAmount || 0) - (e.creditAmount || 0);
+      });
+    }
+
+    let closingBalance = openingBalance;
+    entries.forEach((e) => {
+      closingBalance += (e.debitAmount || 0) - (e.creditAmount || 0);
+    });
+
+    const doc = new PDFDocument({ margin: 45, size: 'A4' });
+    const chunks = [];
+    doc.on('data', (chunk) => chunks.push(chunk));
+
+    await new Promise((resolve, reject) => {
+      doc.on('end', resolve);
+      doc.on('error', reject);
+
+      doc.fontSize(18).font('Helvetica-Bold').text(companyTitle, { align: 'center' });
+      doc.fontSize(13).font('Helvetica-Bold').text('DEALER LEDGER STATEMENT', { align: 'center' });
+      doc.moveDown(0.5);
+
+      doc.fontSize(10).font('Helvetica');
+      doc.text(`Dealer: ${dealer.name} (${dealer.code || 'N/A'})`);
+      if (dealer.phone) doc.text(`Phone: ${dealer.phone}`);
+      if (dealer.gst) doc.text(`GSTIN: ${dealer.gst}`);
+      doc.text(`Period: ${startDate ? new Date(startDate).toLocaleDateString('en-IN') : 'Beginning'} to ${endDate ? new Date(endDate).toLocaleDateString('en-IN') : 'Current'}`);
+      doc.text(`Generated on: ${new Date().toLocaleDateString('en-IN')}`);
+      doc.moveDown(0.5);
+
+      doc.fontSize(10).font('Helvetica-Bold')
+        .text(`Opening Balance: Rs. ${openingBalance.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
+      doc.moveDown(0.5);
+
+      const drawHeader = (yPos) => {
+        doc.fontSize(9).font('Helvetica-Bold');
+        doc.text('Date', 45, yPos, { width: 65 });
+        doc.text('Type', 112, yPos, { width: 70 });
+        doc.text('Ref No.', 185, yPos, { width: 95 });
+        doc.text('Debit', 285, yPos, { width: 80, align: 'right' });
+        doc.text('Credit', 370, yPos, { width: 80, align: 'right' });
+        doc.text('Balance', 455, yPos, { width: 95, align: 'right' });
+        doc.moveTo(45, yPos + 14).lineTo(550, yPos + 14).stroke();
+        return yPos + 20;
+      };
+
+      let y = drawHeader(doc.y);
+      let runningBalance = openingBalance;
+
+      doc.font('Helvetica').fontSize(8.5);
+      entries.forEach((entry) => {
+        runningBalance += (entry.debitAmount || 0) - (entry.creditAmount || 0);
+        if (y > 750) {
+          doc.addPage();
+          y = drawHeader(45);
+          doc.font('Helvetica').fontSize(8.5);
+        }
+        const dateStr = entry.entryDate ? new Date(entry.entryDate).toLocaleDateString('en-IN') : '-';
+        const refStr = entry.invoiceNumber || entry.creditNoteNumber || entry.referenceNumber || '-';
+        doc.text(dateStr, 45, y, { width: 65 });
+        doc.text(entry.transactionType || '-', 112, y, { width: 70 });
+        doc.text(String(refStr).slice(0, 18), 185, y, { width: 95 });
+        doc.text((entry.debitAmount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 }), 285, y, { width: 80, align: 'right' });
+        doc.text((entry.creditAmount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 }), 370, y, { width: 80, align: 'right' });
+        doc.text(runningBalance.toLocaleString('en-IN', { minimumFractionDigits: 2 }), 455, y, { width: 95, align: 'right' });
+        y += 18;
+      });
+
+      doc.y = y + 10;
+      doc.fontSize(11).font('Helvetica-Bold')
+        .text(`Closing Balance: Rs. ${closingBalance.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, 45);
+      doc.moveDown(0.5);
+      doc.fontSize(8).font('Helvetica')
+        .text('This is a computer-generated statement and does not require a signature.', { align: 'center' });
+
+      doc.end();
+    });
+
+    const pdfBuffer = Buffer.concat(chunks);
+    const safeCode = String(dealer.code || dealer.name || dealerId).replace(/[^a-zA-Z0-9_-]/g, '_');
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="Ledger_${safeCode}.pdf"`);
+    res.send(pdfBuffer);
+  } catch (error) {
+    console.error('Download dealer ledger PDF error:', error);
+    res.status(500).json({ success: false, message: error.message || 'Failed to generate ledger PDF' });
   }
 };

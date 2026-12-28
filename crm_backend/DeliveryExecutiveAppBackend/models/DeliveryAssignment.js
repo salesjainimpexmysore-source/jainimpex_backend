@@ -30,7 +30,7 @@ const deliveryAssignmentSchema = new mongoose.Schema({
   },
   status: {
     type: String,
-    enum: ['assigned', 'in_transit', 'delivered', 'failed', 'rescheduled', 'pending_reschedule'],
+    enum: ['assigned', 'in_transit', 'delivered', 'failed', 'rescheduled', 'pending_reschedule', 'cancelled'],
     default: 'assigned'
   },
   deliveryOTP: {
@@ -57,6 +57,32 @@ const deliveryAssignmentSchema = new mongoose.Schema({
   podImages: [{
     type: String  // URLs to uploaded images
   }],
+  receiverName: {
+    type: String
+  },
+  receiverPhone: {
+    type: String
+  },
+  deliveryType: {
+    type: String,
+    enum: ['full', 'partial'],
+    default: 'full'
+  },
+  deliveredItems: [{
+    product: { type: mongoose.Schema.Types.ObjectId, ref: 'Product' },
+    productName: String,
+    orderedQty: Number,
+    deliveredQty: Number,
+    shortQty: Number,
+    damagedQty: Number,
+    reason: String
+  }],
+  otpFallbackReason: {
+    type: String
+  },
+  adminNotes: {
+    type: String
+  },
   failureReason: {
     type: String
   },

@@ -85,7 +85,7 @@ export const imageUpload = multer({
     }
   },
   limits: {
-    fileSize: 2 * 1024 * 1024, // 2MB for images
+    fileSize: 10 * 1024 * 1024, // 10MB raw image limit (auto-converted to compact WebP)
   },
 });
 

@@ -207,15 +207,16 @@ export const getFailedDeliveries = async (req, res) => {
   try {
     const { page = 1, limit = 20, startDate, endDate } = req.query;
     
+    const { DeliveryAssignment } = de(req);
     const query = { status: 'failed' };
     
     if (startDate || endDate) {
-      query.failedAt = {};
-      if (startDate) query.failedAt.$gte = new Date(startDate);
+      query['failureDetails.failedAt'] = {};
+      if (startDate) query['failureDetails.failedAt'].$gte = new Date(startDate);
       if (endDate) {
         const end = new Date(endDate);
         end.setHours(23, 59, 59, 999);
-        query.failedAt.$lte = end;
+        query['failureDetails.failedAt'].$lte = end;
       }
     }
 
@@ -223,7 +224,7 @@ export const getFailedDeliveries = async (req, res) => {
       .populate('deliveryExecutive', 'name phone')
       .populate('dealer', 'name phone address')
       .populate('salesOrder', 'orderNumber totalAmount')
-      .sort({ failedAt: -1 })
+      .sort({ 'failureDetails.failedAt': -1, updatedAt: -1 })
       .limit(limit * 1)
       .skip((page - 1) * limit);
 

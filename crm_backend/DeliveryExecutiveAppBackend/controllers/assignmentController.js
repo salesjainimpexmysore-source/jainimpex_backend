@@ -7,7 +7,7 @@ const de = (req) => req.deModels;
 // Get confirmed orders that are not yet assigned (or all if showAssigned is true)
 export const getConfirmedOrders = async (req, res) => {
   try {
-    const { SalesOrder, DeliveryAssignment } = de(req);
+    const { SalesOrder, DeliveryAssignment, DealerInvoice } = de(req);
     const { 
       page = 1, 
       limit = 10, 
@@ -134,6 +134,29 @@ export const getConfirmedOrders = async (req, res) => {
 
     console.log(`✨ ${filteredOrders.length} ${showAssigned === 'true' || showAssigned === true ? 'total' : 'unassigned'} confirmed orders available`);
 
+    const totalConfirmedMatching = confirmedOrders.length;
+    const assignedMatchingCount = confirmedOrders.filter(o =>
+      assignedOrderIds.some(assignedId => assignedId?.toString() === o._id?.toString())
+    ).length;
+    const unassignedMatchingCount = totalConfirmedMatching - assignedMatchingCount;
+
+    // Lookup linked invoices for these orders
+    const filteredIds = filteredOrders.map(o => o._id);
+    const invoiceMap = new Map();
+    if (DealerInvoice && filteredIds.length > 0) {
+      const invoices = await DealerInvoice.find({
+        salesOrder: { $in: filteredIds },
+        isDeleted: { $ne: true },
+      })
+        .select('salesOrder invoiceNumber status paymentStatus')
+        .lean();
+      invoices.forEach(inv => {
+        if (inv.salesOrder) {
+          invoiceMap.set(inv.salesOrder.toString(), inv);
+        }
+      });
+    }
+
     // Format orders for frontend
     const formattedOrders = filteredOrders.map(order => {
       const dealer = order.dealer || {};
@@ -144,6 +167,7 @@ export const getConfirmedOrders = async (req, res) => {
       const currentDealerPinCode = dealer.location?.addressComponents?.postalCode || '';
       const orderIdStr = order._id?.toString();
       const assignment = assignmentMap.get(orderIdStr);
+      const invoice = invoiceMap.get(orderIdStr);
       
       return {
         _id: order._id,
@@ -176,6 +200,8 @@ export const getConfirmedOrders = async (req, res) => {
         createdAt: order.createdAt,
         // Assignment details if assigned
         isAssigned: !!assignment,
+        invoiceNumber: invoice?.invoiceNumber || null,
+        invoiceStatus: invoice?.status || null,
         assignedExecutive: assignment?.executive ? {
           name: assignment.executive.name,
           phone: assignment.executive.phone
@@ -201,6 +227,11 @@ export const getConfirmedOrders = async (req, res) => {
     res.json({
       success: true,
       data: paginatedOrders,
+      summary: {
+        totalConfirmed: totalConfirmedMatching,
+        assignedCount: assignedMatchingCount,
+        unassignedCount: unassignedMatchingCount,
+      },
       pagination: {
         currentPage: pageNum,
         totalPages: totalPages,
@@ -273,7 +304,7 @@ export const getDeliveryExecutives = async (req, res) => {
 export const assignOrders = async (req, res) => {
   try {
     const { DeliveryAssignment, SalesOrder, User } = de(req);
-    const { executiveId, orderIds, scheduledDate, correctedAddresses } = req.body;
+    const { executiveId, orderIds, scheduledDate, correctedAddresses, dealerNotes, adminNotes } = req.body;
 
     if (!executiveId || !orderIds || !Array.isArray(orderIds) || orderIds.length === 0) {
       return res.status(400).json({
@@ -391,6 +422,19 @@ export const assignOrders = async (req, res) => {
           // Generate OTP for delivery verification
           assignment.generateDeliveryOTP();
 
+          // Attach per-dealer or general assignment note from office/admin
+          const dealerKeyId = order.dealer?._id?.toString() || order.dealer?.toString();
+          const dealerKeyName = order.dealerName || order.dealer?.name;
+          const noteForDealer =
+            (dealerNotes && dealerKeyId && dealerNotes[dealerKeyId]) ||
+            (dealerNotes && dealerKeyName && dealerNotes[dealerKeyName]) ||
+            (dealerNotes && dealerNotes[order._id.toString()]) ||
+            adminNotes ||
+            '';
+          if (String(noteForDealer).trim()) {
+            assignment.adminNotes = String(noteForDealer).trim();
+          }
+
           await assignment.save();
           return assignment;
         })
@@ -487,22 +531,27 @@ export const assignOrders = async (req, res) => {
 // Get all assignments (Admin - Web CRM)
 export const getAllAssignments = async (req, res) => {
   try {
-    const { DeliveryAssignment } = de(req);
+    const { DeliveryAssignment, SalesOrder, Dealer } = de(req);
     const { 
       deliveryExecutive,
       status, 
+      adminPending,
       date, 
       startDate, 
       endDate,
       search,
       page = 1,
-      limit = 20
+      limit = 50
     } = req.query;
     const query = {};
 
     // Delivery executive filter
     if (deliveryExecutive) {
       query.deliveryExecutive = deliveryExecutive;
+    }
+
+    if (adminPending === 'true' || adminPending === true) {
+      query.adminConfirmed = { $ne: true };
     }
 
     // Status filter - include rescheduled items when filtering by 'assigned' or 'all'
@@ -543,11 +592,16 @@ export const getAllAssignments = async (req, res) => {
       console.log('📅 Date range filter applied (getAllAssignments):', { startDate, endDate, query: query.scheduledDate });
     }
 
-    // Search filter (order number or dealer name)
-    if (search) {
+    // Search filter (order number or dealer name via matching ObjectIds)
+    if (search && String(search).trim()) {
+      const rx = new RegExp(String(search).trim(), 'i');
+      const [matchingOrders, matchingDealers] = await Promise.all([
+        SalesOrder.find({ $or: [{ orderNumber: rx }, { dealerName: rx }] }).select('_id').lean(),
+        Dealer.find({ $or: [{ name: rx }, { code: rx }] }).select('_id').lean(),
+      ]);
       query.$or = [
-        { 'salesOrder.orderNumber': { $regex: search, $options: 'i' } },
-        { 'dealer.name': { $regex: search, $options: 'i' } }
+        { salesOrder: { $in: matchingOrders.map(o => o._id) } },
+        { dealer: { $in: matchingDealers.map(d => d._id) } },
       ];
     }
 
@@ -819,7 +873,9 @@ export const getActiveExecutives = async (req, res) => {
           email: exec.email,
           assignedOrders,
           completedToday,
-          status: hasRecentLocation ? 'active' : 'idle',
+          status: hasRecentLocation
+            ? 'active'
+            : (exec.currentLocation?.lastUpdated ? 'idle' : 'offline'),
           latitude: exec.currentLocation?.latitude || null,
           longitude: exec.currentLocation?.longitude || null,
           lastLocationUpdate: exec.currentLocation?.lastUpdated || null,
@@ -1268,7 +1324,9 @@ export const reassignDelivery = async (req, res) => {
   try {
     const { DeliveryAssignment, User } = de(req);
     const { assignmentId } = req.params;
-    const { executiveId, scheduledDate } = req.body;
+    const executiveId = req.body.executiveId || req.body.newExecutiveId;
+    const scheduledDate = req.body.scheduledDate;
+    const reason = req.body.reason || 'Reassigned by admin';
 
     console.log(`🔄 Reassigning delivery ${assignmentId}...`, { executiveId, scheduledDate });
 
@@ -1284,23 +1342,10 @@ export const reassignDelivery = async (req, res) => {
       });
     }
 
-    // Check if assignment can be edited
-    const scheduledDateObj = new Date(assignment.scheduledDate);
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    scheduledDateObj.setHours(0, 0, 0, 0);
-
-    if (scheduledDateObj <= today) {
-      return res.status(400).json({
-        success: false,
-        message: 'Cannot edit delivery on or after the scheduled date',
-      });
-    }
-
     if (['in_transit', 'delivered', 'failed'].includes(assignment.status)) {
       return res.status(400).json({
         success: false,
-        message: 'Cannot edit delivery that is in transit or completed',
+        message: 'Cannot reassign delivery that is in transit or completed',
       });
     }
 
@@ -1315,14 +1360,16 @@ export const reassignDelivery = async (req, res) => {
       }
     }
 
-    // Validate new date if provided
+    // Validate new date if provided (allow today or future)
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
     if (scheduledDate) {
       const newDate = new Date(scheduledDate);
       newDate.setHours(0, 0, 0, 0);
-      if (newDate <= today) {
+      if (newDate < today) {
         return res.status(400).json({
           success: false,
-          message: 'Scheduled date must be in the future',
+          message: 'Scheduled date cannot be in the past',
         });
       }
     }
@@ -1344,10 +1391,10 @@ export const reassignDelivery = async (req, res) => {
     assignment.rescheduleHistory = assignment.rescheduleHistory || [];
     assignment.rescheduleHistory.push({
       previousDate: oldDate,
-      newDate: scheduledDate ? new Date(scheduledDate) : assignment.scheduledDate,
+      rescheduledTo: scheduledDate ? new Date(scheduledDate) : assignment.scheduledDate,
       previousExecutive: oldExecutiveId,
       newExecutive: executiveId || assignment.deliveryExecutive,
-      reason: 'Reassigned by admin',
+      reason,
       rescheduledBy: req.user.userId || req.user._id,
       rescheduledAt: new Date()
     });

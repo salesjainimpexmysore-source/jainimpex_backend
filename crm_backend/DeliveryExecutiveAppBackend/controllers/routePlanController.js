@@ -45,25 +45,37 @@ export const getAllRoutePlans = async (req, res) => {
       .populate('deliveryExecutive', 'name empId phone')
       .populate({
         path: 'deliveries',
-        populate: {
-          path: 'salesOrder',
-          select: 'orderNumber totalAmount dealerName',
-          populate: {
+        populate: [
+          {
+            path: 'salesOrder',
+            select: 'orderNumber totalAmount dealerName deliveryLatitude deliveryLongitude deliveryAddress',
+            populate: {
+              path: 'dealer',
+              select: 'name code address phone location'
+            }
+          },
+          {
             path: 'dealer',
-            select: 'name code address phone'
+            select: 'name code address phone location'
           }
-        }
+        ]
       })
       .populate({
         path: 'optimizedRoute.delivery',
-        populate: {
-          path: 'salesOrder',
-          select: 'orderNumber totalAmount dealerName',
-          populate: {
+        populate: [
+          {
+            path: 'salesOrder',
+            select: 'orderNumber totalAmount dealerName deliveryLatitude deliveryLongitude deliveryAddress',
+            populate: {
+              path: 'dealer',
+              select: 'name code address phone location'
+            }
+          },
+          {
             path: 'dealer',
-            select: 'name code address phone'
+            select: 'name code address phone location'
           }
-        }
+        ]
       })
       .sort({ date: -1, createdAt: -1 })
       .skip(skip)
@@ -352,7 +364,7 @@ export const createRoutePlanFromAssignments = async (req, res) => {
       deliveryExecutive: deliveryExecutive
     })
       .populate('salesOrder', 'orderNumber deliveryLatitude deliveryLongitude')
-      .populate('dealer', 'name latitude longitude')
+      .populate('dealer', 'name location address')
       .lean();
 
     if (assignments.length !== assignmentIds.length) {

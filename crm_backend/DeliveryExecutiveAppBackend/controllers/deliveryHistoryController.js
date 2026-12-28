@@ -5,9 +5,10 @@ export const getDeliveryHistory = async (req, res) => {
   try {
     const { DeliveryAssignment } = de(req);
     const executiveId = req.user?.userId || req.user?._id;
+    const isDeUser = req.user?.role === 'delivery_executive';
     const { 
       page = 1, 
-      limit = 20, 
+      limit = 50, 
       startDate, 
       endDate,
       status,
@@ -17,9 +18,8 @@ export const getDeliveryHistory = async (req, res) => {
 
     const query = {};
 
-    // If executiveId is provided (mobile app), filter by executive
-    // If not provided (web admin), show all
-    if (executiveId) {
+    // Filter by executive only for mobile delivery executive role
+    if (isDeUser && executiveId) {
       query.deliveryExecutive = executiveId;
     }
 
@@ -27,23 +27,28 @@ export const getDeliveryHistory = async (req, res) => {
     if (status) {
       query.status = status;
     } else {
-      // Default: show completed, delivered, and failed deliveries
-      query.status = { $in: ['delivered', 'failed'] };
+      // Default: show completed, delivered, failed, and rescheduled deliveries
+      query.status = { $in: ['delivered', 'failed', 'rescheduled'] };
     }
 
-    // Date range filter
+    // Date range filter (covers deliveryTime, failedAt, or scheduledDate)
     if (startDate || endDate) {
-      query.deliveryTime = {};
+      const dateRange = {};
       if (startDate) {
         const start = new Date(startDate);
         start.setHours(0, 0, 0, 0);
-        query.deliveryTime.$gte = start;
+        dateRange.$gte = start;
       }
       if (endDate) {
         const end = new Date(endDate);
         end.setHours(23, 59, 59, 999);
-        query.deliveryTime.$lte = end;
+        dateRange.$lte = end;
       }
+      query.$or = [
+        { deliveryTime: dateRange },
+        { 'failureDetails.failedAt': dateRange },
+        { scheduledDate: dateRange },
+      ];
     }
 
     // Dealer filter
@@ -51,36 +56,60 @@ export const getDeliveryHistory = async (req, res) => {
       query.dealer = dealer;
     }
 
-    const skip = (parseInt(page) - 1) * parseInt(limit);
+    const pageNum = parseInt(page) || 1;
+    const limitNum = parseInt(limit) || 50;
+    const skip = (pageNum - 1) * limitNum;
 
-    let assignments = await DeliveryAssignment.find(query)
-      .populate('deliveryExecutive', 'name empId phone')
-      .populate('dealer', 'name code phone address')
-      .populate({
-        path: 'salesOrder',
-        select: 'orderNumber totalAmount orderDate products',
-        populate: {
-          path: 'products.product',
-          select: 'productCode itemName'
-        }
-      })
-      .populate('assignedBy', 'name')
-      .sort({ deliveryTime: -1, createdAt: -1 })
-      .skip(skip)
-      .limit(parseInt(limit))
-      .lean();
+    let assignments;
+    let total;
 
-    // Search filter (by order number, dealer name, etc.)
     if (search) {
+      const allMatches = await DeliveryAssignment.find(query)
+        .populate('deliveryExecutive', 'name empId phone')
+        .populate('dealer', 'name code phone address')
+        .populate({
+          path: 'salesOrder',
+          select: 'orderNumber totalAmount orderDate products dealerName',
+          populate: {
+            path: 'products.product',
+            select: 'productCode itemName'
+          }
+        })
+        .populate('assignedBy', 'name')
+        .sort({ deliveryTime: -1, 'failureDetails.failedAt': -1, createdAt: -1 })
+        .lean();
+
       const searchLower = search.toLowerCase();
-      assignments = assignments.filter(assignment => 
+      const filtered = allMatches.filter(assignment =>
         assignment.salesOrder?.orderNumber?.toLowerCase().includes(searchLower) ||
         assignment.dealer?.name?.toLowerCase().includes(searchLower) ||
+        assignment.salesOrder?.dealerName?.toLowerCase().includes(searchLower) ||
         assignment.dealer?.code?.toLowerCase().includes(searchLower)
       );
+      total = filtered.length;
+      assignments = filtered.slice(skip, skip + limitNum);
+    } else {
+      [assignments, total] = await Promise.all([
+        DeliveryAssignment.find(query)
+          .populate('deliveryExecutive', 'name empId phone')
+          .populate('dealer', 'name code phone address')
+          .populate({
+            path: 'salesOrder',
+            select: 'orderNumber totalAmount orderDate products dealerName',
+            populate: {
+              path: 'products.product',
+              select: 'productCode itemName'
+            }
+          })
+          .populate('assignedBy', 'name')
+          .sort({ deliveryTime: -1, 'failureDetails.failedAt': -1, createdAt: -1 })
+          .skip(skip)
+          .limit(limitNum)
+          .lean(),
+        DeliveryAssignment.countDocuments(query),
+      ]);
     }
-
-    const total = await DeliveryAssignment.countDocuments(query);
+    const totalPages = Math.ceil(total / parseInt(limit));
 
     res.json({
       success: true,
@@ -88,6 +117,8 @@ export const getDeliveryHistory = async (req, res) => {
       pagination: {
         total,
         page: parseInt(page),
+        pages: totalPages,
+        hasNextPage: parseInt(page) < totalPages,
         pages: Math.ceil(total / parseInt(limit)),
         itemsPerPage: parseInt(limit)
       }
@@ -107,26 +138,32 @@ export const getDeliveryHistoryStats = async (req, res) => {
   try {
     const { DeliveryAssignment } = de(req);
     const executiveId = req.user?.userId || req.user?._id;
+    const isDeUser = req.user?.role === 'delivery_executive';
     const { startDate, endDate } = req.query;
 
     const query = {};
 
-    if (executiveId) {
+    if (isDeUser && executiveId) {
       query.deliveryExecutive = executiveId;
     }
 
     if (startDate || endDate) {
-      query.deliveryTime = {};
+      const dateRange = {};
       if (startDate) {
         const start = new Date(startDate);
         start.setHours(0, 0, 0, 0);
-        query.deliveryTime.$gte = start;
+        dateRange.$gte = start;
       }
       if (endDate) {
         const end = new Date(endDate);
         end.setHours(23, 59, 59, 999);
-        query.deliveryTime.$lte = end;
+        dateRange.$lte = end;
       }
+      query.$or = [
+        { deliveryTime: dateRange },
+        { 'failureDetails.failedAt': dateRange },
+        { scheduledDate: dateRange },
+      ];
     }
 
     const [totalDeliveries, delivered, failed, inTransit] = await Promise.all([
@@ -164,6 +201,7 @@ export const getDeliveryHistoryStats = async (req, res) => {
 // Get delivery by ID
 export const getDeliveryById = async (req, res) => {
   try {
+    const { DeliveryAssignment } = de(req);
     const { deliveryId } = req.params;
     const executiveId = req.user?.userId || req.user?._id;
 
@@ -174,7 +212,7 @@ export const getDeliveryById = async (req, res) => {
 
     const assignment = await DeliveryAssignment.findOne(query)
       .populate('deliveryExecutive', 'name empId phone')
-      .populate('dealer', 'name code phone address')
+      .populate('dealer', 'name code phone address location')
       .populate({
         path: 'salesOrder',
         populate: {

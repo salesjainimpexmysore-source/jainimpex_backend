@@ -30,7 +30,7 @@ const COMPANIES = [
 const generateOTP = () =>
   Math.floor(100000 + Math.random() * 900000).toString();
 
-const generateToken = (id, company) => generateJWT(id, company);
+const generateToken = (id, company, sessionId = null) => generateJWT(id, company, sessionId, '90d');
 
 // Helper — get User model for a company DB
 const getUserModel = (dbKey) => {

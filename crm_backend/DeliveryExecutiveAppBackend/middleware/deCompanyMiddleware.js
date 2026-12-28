@@ -5,6 +5,7 @@ export const attachDeModels = (req, res, next) => {
   try {
     req.deModels = getDeModels(req);
     req.company = req.deModels.company;
+    req.dbConnection = req.deModels.db;
     next();
   } catch (error) {
     return res.status(error.statusCode || 500).json({

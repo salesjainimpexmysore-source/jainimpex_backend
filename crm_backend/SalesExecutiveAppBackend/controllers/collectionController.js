@@ -1,4 +1,5 @@
 import { getModels } from '../utils/getModels.js';
+import { uploadToCloudinary } from '../../utils/mediaStorage.js';
 
 // Create collection
 export const createCollection = async (req, res) => {
@@ -50,6 +51,18 @@ export const createCollection = async (req, res) => {
       });
     }
 
+    let receiptImageUrl = null;
+    if (req.file) {
+      const uploaded = await uploadToCloudinary(req.file, {
+        folder: 'se_receipts',
+        localDir: 'receipts',
+        maxWidth: 1080,
+        maxHeight: 1080,
+        quality: 78,
+      });
+      receiptImageUrl = uploaded.url;
+    }
+
     const collection = new Collection({
       dealer: dealerId,
       dealerName: dealer.name,
@@ -60,7 +73,7 @@ export const createCollection = async (req, res) => {
       chequeDate,
       bankName,
       transactionId: effectiveTransactionId,
-      receiptImage: req.file ? `/uploads/receipts/${req.file.filename}` : null,
+      receiptImage: receiptImageUrl,
       notes: notes || req.body.remarks || '',
       cashSplitRequired: req.body.cashSplitRequired === 'true' || req.body.cashSplitRequired === true,
       collectedBy: user._id,

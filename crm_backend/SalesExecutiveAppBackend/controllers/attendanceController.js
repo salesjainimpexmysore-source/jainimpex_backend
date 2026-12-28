@@ -6,6 +6,7 @@ import { attendanceSchema as hrmsAttendanceSchema } from '../../models/Attendanc
 import admin from 'firebase-admin';
 import path from 'path';
 import fs from 'fs';
+import { uploadToCloudinary } from '../../utils/mediaStorage.js';
 
 // Master company where all SE Attendance records are stored
 const ATTENDANCE_MASTER_COMPANY = 'jain-impex';
@@ -78,7 +79,14 @@ export const checkIn = async (req, res) => {
 
     let checkInSelfie = '';
     if (req.file) {
-      checkInSelfie = `/uploads/selfies/${req.file.filename}`;
+      const uploaded = await uploadToCloudinary(req.file, {
+        folder: 'se_selfies',
+        localDir: 'selfies',
+        maxWidth: 720,
+        maxHeight: 720,
+        quality: 75,
+      });
+      checkInSelfie = uploaded.url;
     }
 
     const checkInTime = new Date();
@@ -187,7 +195,14 @@ export const checkOut = async (req, res) => {
 
     let checkOutSelfie = '';
     if (req.file) {
-      checkOutSelfie = `/uploads/selfies/${req.file.filename}`;
+      const uploaded = await uploadToCloudinary(req.file, {
+        folder: 'se_selfies',
+        localDir: 'selfies',
+        maxWidth: 720,
+        maxHeight: 720,
+        quality: 75,
+      });
+      checkOutSelfie = uploaded.url;
     }
 
     attendance.checkOutTime = new Date();

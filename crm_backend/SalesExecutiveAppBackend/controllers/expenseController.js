@@ -1,4 +1,5 @@
 import { getModels } from '../utils/getModels.js';
+import { uploadToCloudinary } from '../../utils/mediaStorage.js';
 
 // Create claim (Sales Executive)
 export const createExpense = async (req, res) => {
@@ -18,11 +19,17 @@ export const createExpense = async (req, res) => {
 
     let document = null;
     if (req.file) {
-      const webPath = `/uploads/expenses/${req.file.filename}`;
+      const uploaded = await uploadToCloudinary(req.file, {
+        folder: 'se_expenses',
+        localDir: 'expenses',
+        maxWidth: 1080,
+        maxHeight: 1080,
+        quality: 78,
+      });
       document = {
         filename: req.file.filename,
         originalName: req.file.originalname,
-        path: webPath,
+        path: uploaded.url,
         mimetype: req.file.mimetype,
         size: req.file.size
       };

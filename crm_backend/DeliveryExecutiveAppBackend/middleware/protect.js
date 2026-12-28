@@ -12,9 +12,12 @@ export const protect = async (req, res, next) => {
   try {
     let token;
 
-    // Check for token in Authorization header
+    // Check for token in Authorization header or query param
     if (req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
       token = req.headers.authorization.split(' ')[1];
+    }
+    if (!token && typeof req.query?.token === 'string' && req.query.token.trim()) {
+      token = req.query.token.trim();
     }
 
     if (!token) {
@@ -36,11 +39,18 @@ export const protect = async (req, res, next) => {
       });
     }
 
-    // Extract company from token (multi-company support)
-    const company = decoded.company || 'jain-impex';
+    // Extract company from token (multi-company support — no silent fallback)
+    const company = decoded.company;
+    if (!company) {
+      return res.status(401).json({
+        success: false,
+        message: 'Not authorized. Company context missing from token.'
+      });
+    }
 
     // Get user from the correct company database
-    const User = getUserModel(company);
+    const conn = getCompanyConnection(company);
+    const User = conn.models.User || conn.model('User', userSchema);
     const user = await User.findById(decoded.userId).select('-password');
 
     if (!user) {
@@ -76,6 +86,7 @@ export const protect = async (req, res, next) => {
       name: user.name
     };
     req.company = company;
+    req.dbConnection = conn;
 
     next();
   } catch (error) {

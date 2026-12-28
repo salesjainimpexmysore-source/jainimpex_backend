@@ -4,10 +4,12 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { dirname } from 'path';
 import { getDeModels } from '../utils/deDbHelper.js';
+import { generateInvoicePDF } from '../../utils/pdfGenerator.js';
 import { sendPushNotification } from '../../services/firebaseNotificationService.js';
 import { notifyDeliveryCompleted, notifyDeliveryFailed, notifyDeliveryRescheduled } from '../../services/adminNotificationService.js';
 import StockMovementService from '../../services/stockMovementService.js';
 import { updateSalesOrderStatus } from '../../controllers/salesOrderController.js';
+import { uploadToCloudinary } from '../../utils/mediaStorage.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -29,11 +31,11 @@ const upload = multer({
   storage,
   limits: { fileSize: 5 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
-    const allowed = /jpeg|jpg|png|pdf/;
+    const allowed = /jpeg|jpg|png|webp|heic|pdf/;
     if (allowed.test(path.extname(file.originalname).toLowerCase()) && allowed.test(file.mimetype)) {
       cb(null, true);
     } else {
-      cb(new Error('Only jpeg, jpg, png, pdf files allowed'));
+      cb(new Error('Only jpeg, jpg, png, webp, heic, pdf files allowed'));
     }
   },
 });
@@ -165,10 +167,12 @@ export const verifyDeliveryOTP = async (req, res) => {
       return res.status(403).json({ success: false, message: 'Unauthorized' });
     }
 
-    // Check OTP expiry (10 minutes)
-    const otpAge = Date.now() - new Date(assignment.otpGeneratedAt).getTime();
-    if (otpAge > 10 * 60 * 1000) {
-      return res.status(400).json({ success: false, message: 'OTP expired. Please request a new one.' });
+    // Check OTP expiry (10 minutes) if otpGeneratedAt is present
+    if (assignment.otpGeneratedAt) {
+      const otpAge = Date.now() - new Date(assignment.otpGeneratedAt).getTime();
+      if (otpAge > 10 * 60 * 1000) {
+        return res.status(400).json({ success: false, message: 'OTP expired. Please request a new one.' });
+      }
     }
 
     // Check attempts (max 5)
@@ -225,15 +229,35 @@ export const completeDelivery = async (req, res) => {
       return res.status(403).json({ success: false, message: 'Unauthorized' });
     }
 
-    // OTP must be verified first
+    // OTP must be verified first (unless fallback reason provided for offline/no-app dealer)
+    const { receiverName, receiverPhone, deliveryType, deliveredItems, otpFallbackReason } = req.body;
     if (!assignment.otpVerified) {
-      return res.status(400).json({ success: false, message: 'OTP not verified. Please verify OTP first.' });
+      if (otpFallbackReason && String(otpFallbackReason).trim()) {
+        assignment.otpFallbackReason = String(otpFallbackReason).trim();
+      } else {
+        return res.status(400).json({ success: false, message: 'OTP not verified. Please verify OTP first.' });
+      }
     }
 
     // Images are mandatory (at least 1)
-    const podImages = req.files ? req.files.map((file) => `/uploads/pod/${file.filename}`) : [];
-    if (podImages.length === 0) {
+    if (!req.files || req.files.length === 0) {
       return res.status(400).json({ success: false, message: 'At least 1 proof of delivery image is required.' });
+    }
+    const podUploads = await Promise.all(
+      req.files.map((file) =>
+        uploadToCloudinary(file, { folder: 'de_pod', localDir: 'pod', maxWidth: 1080, maxHeight: 1080, quality: 78 })
+      )
+    );
+    const podImages = podUploads.map((u) => u.url);
+
+    // Parse location safely from multipart/form-data
+    let parsedLoc = location;
+    if (typeof location === 'string' && location.trim()) {
+      try { parsedLoc = JSON.parse(location); } catch (e) { parsedLoc = null; }
+    }
+    let parsedItems = deliveredItems;
+    if (typeof deliveredItems === 'string' && deliveredItems.trim()) {
+      try { parsedItems = JSON.parse(deliveredItems); } catch (e) { parsedItems = null; }
     }
 
     // Update assignment — status = "delivered" (pending admin confirmation)
@@ -242,11 +266,19 @@ export const completeDelivery = async (req, res) => {
     assignment.deliveryTime = new Date();
     assignment.podImages = podImages;
     if (notes) assignment.notes = notes;
-    if (location) {
+    if (receiverName) assignment.receiverName = String(receiverName).trim();
+    if (receiverPhone) assignment.receiverPhone = String(receiverPhone).trim();
+    if (deliveryType === 'partial' || deliveryType === 'full') {
+      assignment.deliveryType = deliveryType;
+    }
+    if (Array.isArray(parsedItems) && parsedItems.length > 0) {
+      assignment.deliveredItems = parsedItems;
+    }
+    if (parsedLoc && !Number.isNaN(parseFloat(parsedLoc.latitude)) && !Number.isNaN(parseFloat(parsedLoc.longitude))) {
       assignment.deliveryLocation = {
-        latitude: parseFloat(location.latitude),
-        longitude: parseFloat(location.longitude),
-        address: location.address || '',
+        latitude: parseFloat(parsedLoc.latitude),
+        longitude: parseFloat(parsedLoc.longitude),
+        address: parsedLoc.address || '',
       };
     }
 
@@ -287,7 +319,7 @@ export const rescheduleDelivery = async (req, res) => {
       return res.status(400).json({ success: false, message: 'New date and reason are required' });
     }
 
-    const assignment = await DeliveryAssignment.findById(assignmentId);
+    const assignment = await DeliveryAssignment.findById(assignmentId).populate('dealer', 'name');
     if (!assignment) {
       return res.status(404).json({ success: false, message: 'Assignment not found' });
     }
@@ -365,7 +397,7 @@ export const failDelivery = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Failure reason is required' });
     }
 
-    const assignment = await DeliveryAssignment.findById(assignmentId);
+    const assignment = await DeliveryAssignment.findById(assignmentId).populate('dealer', 'name');
     if (!assignment) {
       return res.status(404).json({ success: false, message: 'Assignment not found' });
     }
@@ -377,19 +409,31 @@ export const failDelivery = async (req, res) => {
     }
 
     // Images mandatory for failed delivery
-    const failureImages = req.files ? req.files.map((file) => `/uploads/pod/${file.filename}`) : [];
-    if (failureImages.length === 0) {
+    if (!req.files || req.files.length === 0) {
       return res.status(400).json({ success: false, message: 'At least 1 photo is required for failed delivery (proof).' });
     }
+    const failureUploads = await Promise.all(
+      req.files.map((file) =>
+        uploadToCloudinary(file, { folder: 'de_pod', localDir: 'pod', maxWidth: 1080, maxHeight: 1080, quality: 78 })
+      )
+    );
+    const failureImages = failureUploads.map((u) => u.url);
 
+    let parsedFailLoc = location;
+    if (typeof location === 'string' && location.trim()) {
+      try { parsedFailLoc = JSON.parse(location); } catch (e) { parsedFailLoc = null; }
+    }
     assignment.status = 'failed';
+    assignment.failureReason = reason;
     assignment.failureDetails = {
       reason,
       note: note || '',
       images: failureImages,
       failedAt: new Date(),
       failedBy: executiveId,
-      location: location ? { latitude: parseFloat(location.latitude), longitude: parseFloat(location.longitude) } : null,
+      location: parsedFailLoc && !Number.isNaN(parseFloat(parsedFailLoc.latitude)) && !Number.isNaN(parseFloat(parsedFailLoc.longitude))
+        ? { latitude: parseFloat(parsedFailLoc.latitude), longitude: parseFloat(parsedFailLoc.longitude) }
+        : null,
     };
     // SalesOrder NOT touched — admin decides
 
@@ -422,10 +466,10 @@ export const failDelivery = async (req, res) => {
 // ─────────────────────────────────────────────────────────────
 export const adminConfirmDelivery = async (req, res) => {
   try {
-    const { DeliveryAssignment, SalesOrder } = de(req);
+    const { DeliveryAssignment, SalesOrder, DealerInvoice } = de(req);
     const { assignmentId } = req.params;
 
-    const assignment = await DeliveryAssignment.findById(assignmentId);
+    const assignment = await DeliveryAssignment.findById(assignmentId).populate('dealer', 'name');
     if (!assignment) {
       return res.status(404).json({ success: false, message: 'Assignment not found' });
     }
@@ -477,6 +521,22 @@ export const adminConfirmDelivery = async (req, res) => {
       }
     }
 
+    if (DealerInvoice && assignment.salesOrder) {
+      await DealerInvoice.updateMany(
+        {
+          salesOrder: assignment.salesOrder,
+          isDeleted: { $ne: true },
+          status: { $in: ['Approved', 'Dispatched'] },
+        },
+        {
+          $set: {
+            status: 'Delivered',
+            deliveredAt: assignment.deliveryTime || new Date(),
+          },
+        }
+      ).catch((err) => console.warn('DealerInvoice delivery sync warning:', err.message));
+    }
+
     // Update assignment only after SalesOrder stock/lifecycle transition succeeds
     assignment.adminConfirmed = true;
     assignment.adminConfirmedAt = new Date();
@@ -504,7 +564,7 @@ export const adminRejectDelivery = async (req, res) => {
     const { assignmentId } = req.params;
     const { reason } = req.body;
 
-    const assignment = await DeliveryAssignment.findById(assignmentId);
+    const assignment = await DeliveryAssignment.findById(assignmentId).populate('dealer', 'name');
     if (!assignment) {
       return res.status(404).json({ success: false, message: 'Assignment not found' });
     }
@@ -540,7 +600,7 @@ export const adminHandleFailed = async (req, res) => {
     const { assignmentId } = req.params;
     const { action } = req.body; // "reassign" or "cancel"
 
-    const assignment = await DeliveryAssignment.findById(assignmentId);
+    const assignment = await DeliveryAssignment.findById(assignmentId).populate('dealer', 'name');
     if (!assignment) {
       return res.status(404).json({ success: false, message: 'Assignment not found' });
     }
@@ -576,5 +636,93 @@ export const adminHandleFailed = async (req, res) => {
         console.error('Failed to release SO lease:', err.message);
       });
     }
+  }
+};
+
+// ─────────────────────────────────────────────────────────────
+// START DELIVERY (Marks assignment in_transit)
+// ─────────────────────────────────────────────────────────────
+export const startDelivery = async (req, res) => {
+  try {
+    const { DeliveryAssignment } = de(req);
+    const { id } = req.params;
+    const executiveId = req.user.userId || req.user._id;
+
+    const assignment = await DeliveryAssignment.findById(id);
+    if (!assignment) {
+      return res.status(404).json({ success: false, message: 'Assignment not found' });
+    }
+
+    if (assignment.deliveryExecutive.toString() !== executiveId.toString()) {
+      return res.status(403).json({ success: false, message: 'Unauthorized' });
+    }
+
+    if (!['assigned', 'rescheduled', 'in_transit'].includes(assignment.status)) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot start delivery from status '${assignment.status}'`,
+      });
+    }
+
+    assignment.status = 'in_transit';
+    if (!assignment.startedAt) assignment.startedAt = new Date();
+    await assignment.save();
+
+    res.json({
+      success: true,
+      message: 'Delivery started',
+      data: assignment,
+    });
+  } catch (error) {
+    console.error('Start delivery error:', error);
+    res.status(500).json({ success: false, message: 'Failed to start delivery', error: error.message });
+  }
+};
+
+// ─────────────────────────────────────────────────────────────
+// DOWNLOAD LINKED INVOICE PDF FOR DELIVERY ASSIGNMENT
+// ─────────────────────────────────────────────────────────────
+export const downloadDeliveryInvoicePDF = async (req, res) => {
+  try {
+    const { DeliveryAssignment, DealerInvoice } = de(req);
+    const { deliveryId } = req.params;
+    const executiveId = req.user?.userId || req.user?._id;
+
+    const assignment = await DeliveryAssignment.findById(deliveryId).lean();
+    if (!assignment) {
+      return res.status(404).json({ success: false, message: 'Assignment not found' });
+    }
+
+    if (
+      req.user?.role === 'delivery_executive'
+      && assignment.deliveryExecutive?.toString() !== executiveId?.toString()
+    ) {
+      return res.status(403).json({ success: false, message: 'Unauthorized' });
+    }
+
+    const invoice = await DealerInvoice.findOne({
+      salesOrder: assignment.salesOrder,
+      isDeleted: { $ne: true },
+    })
+      .populate('dealer', 'name code phone email address gst')
+      .populate('items.product', 'itemName productCode HSNCode unit')
+      .populate('salesOrder', 'orderNumber')
+      .sort({ createdAt: -1 })
+      .lean();
+
+    if (!invoice) {
+      return res.status(404).json({ success: false, message: 'No invoice generated for this order yet' });
+    }
+
+    const company = req.company || req.deModels?.company;
+    const pdfBuffer = await generateInvoicePDF(invoice, { company });
+    const safeNumber = String(invoice.invoiceNumber || deliveryId).replace(/[^a-zA-Z0-9_-]/g, '_');
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="Invoice_${safeNumber}.pdf"`);
+    res.send(pdfBuffer);
+  } catch (error) {
+    console.error('Download delivery invoice PDF error:', error);
+    res.status(500).json({ success: false, message: error.message || 'Failed to generate invoice PDF' });
   }
 };

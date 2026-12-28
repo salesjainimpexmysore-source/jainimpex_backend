@@ -18,6 +18,10 @@ import {
   buildProductSearchConditions,
   buildSeparatorInsensitivePattern,
 } from "../utils/productSearch.js";
+import {
+  uploadProductImageToImageKit,
+  deleteImageKitUrls,
+} from "../utils/mediaStorage.js";
 
 // Helper function to get models from company-specific connection
 const getModels = (dbConnection) => {
@@ -868,10 +872,29 @@ export const updateProduct = async (req, res) => {
       }
     }
 
+    const previousImages = Array.isArray(product.images) ? [...product.images] : [];
+
     Object.entries(updates).forEach(([field, value]) => {
       product[field] = value;
     });
     await product.save();
+
+    if (hasOwn(updates, "images")) {
+      const nextSet = new Set(Array.isArray(product.images) ? product.images : []);
+      const removedUrls = previousImages.filter((url) => url && !nextSet.has(url));
+      if (removedUrls.length > 0) {
+        const unreferenced = [];
+        for (const url of removedUrls) {
+          const usedElsewhere = await Product.exists({ _id: { $ne: product._id }, images: url });
+          if (!usedElsewhere) unreferenced.push(url);
+        }
+        if (unreferenced.length > 0) {
+          deleteImageKitUrls(unreferenced).catch((err) =>
+            console.warn("⚠️ Product image cleanup warning:", err.message)
+          );
+        }
+      }
+    }
 
     const priceFieldsChanged = ["mrp", "unitPrice", "gst", "rateSlabs"].some((field) =>
       hasOwn(updates, field)
@@ -935,14 +958,14 @@ export const uploadProductImage = async (req, res) => {
       });
     }
 
-    // Return the image URL
-    const imageUrl = `/uploads/${req.file.filename}`;
+    const uploaded = await uploadProductImageToImageKit(req.file);
 
     res.status(200).json({
       success: true,
       message: "Image uploaded successfully",
-      url: imageUrl,
-      filename: req.file.filename,
+      url: uploaded.url,
+      filename: uploaded.fileName || req.file.filename,
+      provider: uploaded.provider,
     });
   } catch (error) {
     console.error("Upload product image error:", error);
@@ -1023,6 +1046,19 @@ export const deleteProduct = async (req, res) => {
     });
 
     await Product.findByIdAndDelete(productId);
+
+    if (Array.isArray(product.images) && product.images.length > 0) {
+      const unreferenced = [];
+      for (const url of product.images) {
+        const usedElsewhere = await Product.exists({ _id: { $ne: product._id }, images: url });
+        if (!usedElsewhere) unreferenced.push(url);
+      }
+      if (unreferenced.length > 0) {
+        deleteImageKitUrls(unreferenced).catch((err) =>
+          console.warn("⚠️ Product delete image cleanup warning:", err.message)
+        );
+      }
+    }
 
     res.json({
       success: true,

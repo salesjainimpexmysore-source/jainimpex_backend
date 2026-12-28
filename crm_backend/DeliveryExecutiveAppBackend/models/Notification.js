@@ -79,6 +79,8 @@ notificationSchema.statics.getUnreadCount = async function(userId) {
   return await this.countDocuments({ user: userId, read: false });
 };
 
+export { notificationSchema as deNotificationSchema };
+
 // Check if model already exists to prevent OverwriteModelError
 // Use unique model name to avoid conflict with Dealer App's Notification model
 export default mongoose.models.DENotification || mongoose.model('DENotification', notificationSchema);

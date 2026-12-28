@@ -796,7 +796,7 @@ export const getMySalesOrders = async (req, res) => {
   try {
     const user = req.user;
     const { status, page = 1, limit = 20 } = req.query;
-    const { SalesOrder } = getModels(req);
+    const { SalesOrder, DealerInvoice } = getModels(req);
 
     console.log('📋 Fetching orders for sales executive:', user.name);
 
@@ -815,13 +815,57 @@ export const getMySalesOrders = async (req, res) => {
       .limit(parseInt(limit))
       .lean();
 
+    const orderIds = orders.map((o) => o._id);
+    const invoices = orderIds.length > 0 && DealerInvoice
+      ? await DealerInvoice.find({
+          salesOrder: { $in: orderIds },
+          isDeleted: { $ne: true },
+        })
+          .select('salesOrder invoiceNumber status paymentStatus dispatchDate')
+          .lean()
+      : [];
+
+    const invoiceByOrderId = new Map();
+    invoices.forEach((inv) => {
+      if (inv.salesOrder) {
+        invoiceByOrderId.set(String(inv.salesOrder), inv);
+      }
+    });
+
+    const enrichedOrders = orders.map((order) => {
+      const inv = invoiceByOrderId.get(String(order._id));
+      const st = String(order.status || '').toLowerCase();
+      let dispatchStage = 'Order Placed';
+      if (st === 'cancelled' || st === 'rejected') {
+        dispatchStage = 'Cancelled';
+      } else if (inv?.status === 'Delivered' || st === 'delivered') {
+        dispatchStage = 'Delivered';
+      } else if (inv?.status === 'Dispatched' || st === 'in transit') {
+        dispatchStage = 'Out for Delivery';
+      } else if (inv) {
+        dispatchStage = 'Invoiced';
+      } else if (st === 'approved' || st === 'confirmed' || st === 'processing') {
+        dispatchStage = 'Approved';
+      }
+
+      return {
+        ...order,
+        invoiceId: inv?._id || null,
+        invoiceNumber: inv?.invoiceNumber || null,
+        invoiceStatus: inv?.status || null,
+        paymentStatus: inv?.paymentStatus || null,
+        dispatchDate: inv?.dispatchDate || null,
+        dispatchStage,
+      };
+    });
+
     const total = await SalesOrder.countDocuments(query);
 
-    console.log(`✅ Found ${orders.length} orders`);
+    console.log(`✅ Found ${enrichedOrders.length} orders`);
 
     res.json({
       success: true,
-      orders,
+      orders: enrichedOrders,
       pagination: {
         page: parseInt(page),
         limit: parseInt(limit),

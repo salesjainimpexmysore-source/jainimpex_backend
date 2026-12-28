@@ -5,9 +5,12 @@ import { dealerSchema } from '../../models/Dealer.js';
 import { productSchema } from '../../models/Product.js';
 import { regionSchema } from '../../models/Region.js';
 import { notificationSchema } from '../../models/Notification.js';
+import { dealerInvoiceSchema } from '../../models/DealerInvoice.js';
+import { dealerLedgerSchema } from '../../models/DealerLedger.js';
 import { deliveryAssignmentSchema } from '../models/DeliveryAssignment.js';
 import { deliveryPaymentSchema } from '../models/DeliveryPayment.js';
 import { deliveryRouteSchema } from '../models/DeliveryRoute.js';
+import { deNotificationSchema } from '../models/Notification.js';
 
 /** Resolve company from the authenticated token context. Request data cannot override it. */
 export function resolveCompanyKey(req) {
@@ -46,5 +49,8 @@ export function getDeModels(req) {
     Product: model('Product', productSchema),
     Region: model('Region', regionSchema),
     Notification: model('Notification', notificationSchema),
+    DENotification: model('DENotification', deNotificationSchema),
+    DealerInvoice: model('DealerInvoice', dealerInvoiceSchema),
+    DealerLedger: model('DealerLedger', dealerLedgerSchema),
   };
 }

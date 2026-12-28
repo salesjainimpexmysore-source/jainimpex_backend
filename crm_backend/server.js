@@ -423,6 +423,31 @@ if (useCluster && cluster.isPrimary) {
   app.use('/api/fixed-assets', fixedAssetRoutes);
   app.use('/api/test', testRoutes);
   app.use('/api/notifications', notificationRoutes);
+
+  // Public Staff App version check endpoint (used by Force Update & Play Store fallback)
+  app.get('/api/app-version', (req, res) => {
+    const latestVersionCode = parseInt(process.env.STAFF_APP_LATEST_VERSION_CODE || '1', 10);
+    const minVersionCode = parseInt(process.env.STAFF_APP_MIN_VERSION_CODE || '1', 10);
+    const latestVersionName = process.env.STAFF_APP_LATEST_VERSION_NAME || '1.0';
+    const forceUpdate = process.env.STAFF_APP_FORCE_UPDATE !== 'false';
+    const message =
+      process.env.STAFF_APP_UPDATE_MESSAGE ||
+      'A new version of Jain Impex Staff App is available on Play Store. Please update to continue.';
+    const playStoreUrl =
+      process.env.STAFF_APP_PLAY_STORE_URL ||
+      'https://play.google.com/store/apps/details?id=com.jainimpex.staff';
+
+    res.json({
+      success: true,
+      packageId: 'com.jainimpex.staff',
+      latestVersionCode,
+      minVersionCode,
+      latestVersionName,
+      forceUpdate,
+      message,
+      playStoreUrl,
+    });
+  });
   app.use('/api/support/chat', chatRoutes);
   app.use('/api/collections', collectionRoutes);
 
@@ -684,6 +709,14 @@ if (useCluster && cluster.isPrimary) {
     await import('./cron/seTrackingAutoStop.js');
   } catch (error) {
     console.error('❌ Failed to initialize SE tracking auto-stop cron:', error);
+  }
+
+  // Initialize SE Selfie 60-day auto-cleanup cron (2:30 AM IST daily)
+  try {
+    const { startSelfieCleanupCron } = await import('./cron/selfieCleanup.js');
+    startSelfieCleanupCron();
+  } catch (error) {
+    console.error('❌ Failed to initialize SE selfie cleanup cron:', error);
   }
 
   // Start server

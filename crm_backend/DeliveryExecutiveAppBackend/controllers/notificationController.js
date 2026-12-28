@@ -1,8 +1,11 @@
-import Notification from '../models/Notification.js';
+import GlobalDENotification from '../models/Notification.js';
+
+const getNotificationModel = (req) => req.deModels?.DENotification || GlobalDENotification;
 
 // Get all notifications for user
 export const getNotifications = async (req, res) => {
   try {
+    const Notification = getNotificationModel(req);
     const userId = req.user.userId || req.user._id;
     const { page = 1, limit = 20, unreadOnly = false } = req.query;
 
@@ -50,6 +53,7 @@ export const getNotifications = async (req, res) => {
 // Get unread count
 export const getUnreadCount = async (req, res) => {
   try {
+    const Notification = getNotificationModel(req);
     const userId = req.user.userId || req.user._id;
     const count = await Notification.countDocuments({ user: userId, read: false });
 
@@ -70,6 +74,7 @@ export const getUnreadCount = async (req, res) => {
 // Mark notification as read
 export const markAsRead = async (req, res) => {
   try {
+    const Notification = getNotificationModel(req);
     const userId = req.user.userId || req.user._id;
     const { notificationId } = req.params;
 
@@ -105,6 +110,7 @@ export const markAsRead = async (req, res) => {
 // Mark all as read
 export const markAllAsRead = async (req, res) => {
   try {
+    const Notification = getNotificationModel(req);
     const userId = req.user.userId || req.user._id;
 
     await Notification.updateMany(
@@ -129,6 +135,7 @@ export const markAllAsRead = async (req, res) => {
 // Delete notification
 export const deleteNotification = async (req, res) => {
   try {
+    const Notification = getNotificationModel(req);
     const userId = req.user.userId || req.user._id;
     const { notificationId } = req.params;
 
@@ -161,6 +168,7 @@ export const deleteNotification = async (req, res) => {
 // Create notification (for testing or admin use)
 export const createNotification = async (req, res) => {
   try {
+    const Notification = getNotificationModel(req);
     const { userId, type, title, message, data } = req.body;
 
     if (!userId || !type || !title || !message) {

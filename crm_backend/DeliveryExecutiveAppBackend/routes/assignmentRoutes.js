@@ -30,15 +30,15 @@ import { attachDeModels } from '../middleware/deCompanyMiddleware.js';
 
 // ─── Assignment routes (Admin/Web) ───────────────────────────
 router.get('/all', protectAdmin, attachDeModels, getAllAssignments);
-router.get('/confirmed-orders', protect, attachDeModels, getConfirmedOrders);
-router.get('/executives', protect, attachDeModels, getDeliveryExecutives);
-router.post('/assign', protect, attachDeModels, assignOrders);
+router.get('/confirmed-orders', protectAdmin, attachDeModels, getConfirmedOrders);
+router.get('/executives', protectAdmin, attachDeModels, getDeliveryExecutives);
+router.post('/assign', protectAdmin, attachDeModels, assignOrders);
 router.get('/my-assignments', protect, attachDeModels, getMyAssignments);
 router.put('/assignment/:assignmentId/status', protect, attachDeModels, updateAssignmentStatus);
-router.get('/active-executives', protect, attachDeModels, getActiveExecutives);
+router.get('/active-executives', protectAdmin, attachDeModels, getActiveExecutives);
 router.post('/location', protect, attachDeModels, updateLocation);
 router.post('/optimize-route', protect, attachDeModels, optimizeRoute);
-router.put('/:assignmentId/reassign', protect, attachDeModels, reassignDelivery);
+router.put('/:assignmentId/reassign', protectAdmin, attachDeModels, reassignDelivery);
 
 // ─── Admin: Change delivery date ─────────────────────────────
 router.put('/assignment/:assignmentId/change-date', protectAdmin, attachDeModels, async (req, res) => {
@@ -93,7 +93,7 @@ router.put('/assignment/:assignmentId/change-date', protectAdmin, attachDeModels
 router.delete('/assignment/:assignmentId/cancel', protectAdmin, attachDeModels, async (req, res) => {
   let orderLease = null;
   try {
-    const { DeliveryAssignment, SalesOrder } = req.deModels;
+    const { DeliveryAssignment, SalesOrder, DeliveryRoute } = req.deModels;
     const { assignmentId } = req.params;
 
     const assignment = await DeliveryAssignment.findById(assignmentId);
@@ -118,8 +118,14 @@ router.delete('/assignment/:assignmentId/cancel', protectAdmin, attachDeModels, 
       await SalesOrder.findByIdAndUpdate(assignment.salesOrder, { status: 'Confirmed' });
     }
 
-    // Delete the assignment
+    // Delete the assignment and remove from any DeliveryRoute
     await DeliveryAssignment.findByIdAndDelete(assignmentId);
+    if (DeliveryRoute) {
+      await DeliveryRoute.updateMany(
+        { deliveries: assignmentId },
+        { $pull: { deliveries: assignmentId, optimizedRoute: { delivery: assignmentId } } }
+      ).catch(() => {});
+    }
 
     res.json({ success: true, message: 'Assignment cancelled. Order is back in the assignment pool.' });
   } catch (error) {
