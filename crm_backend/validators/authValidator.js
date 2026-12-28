@@ -59,7 +59,7 @@ export const loginSchema = Joi.object({
   
   company: Joi.string()
     .required()
-    .valid('jain-impex', 'ridhi', 'shree-jain-impex', 'vinod-personal')
+    .valid('jain-impex', 'ridhi', 'shree-jain-impex', 'vinod-personal', 'naman-personal')
     .messages({
       'any.required': 'Company identifier is required',
       'any.only': 'Invalid company identifier'
