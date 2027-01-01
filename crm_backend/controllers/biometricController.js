@@ -3,6 +3,13 @@ import { biometricEmployeeSchema } from '../models/BiometricEmployee.js';
 import { employeeSchema } from '../models/Employee.js';
 import { getCompanyConnection, isValidCompany } from '../config/multiDatabase.js';
 
+// Rolling 6-calendar-month cutoff in IST (keeps current month + previous 5 months)
+export const getBiometricRetentionCutoff = (now = new Date()) => {
+  const istNow = new Date(now.getTime() + 5.5 * 3600000);
+  const startMonth = Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth() - 5, 1, 0, 0, 0, 0);
+  return new Date(startMonth - 5.5 * 3600000);
+};
+
 // Resolve the BiometricPunch model on the right company's database
 const getModel = (company) => {
   const conn = getCompanyConnection(company);
@@ -32,13 +39,19 @@ export const ingestPunches = async (req, res) => {
     }
 
     const BiometricPunch = getModel(company);
+    const retentionCutoff = getBiometricRetentionCutoff();
 
     const ops = [];
     let maxSourceId = 0;
+    let skippedOld = 0;
     for (const p of punches) {
       if (!p.cardNo || !p.punchAt) continue;
       const punchAt = new Date(p.punchAt);
       if (isNaN(punchAt.getTime())) continue;
+      if (punchAt < retentionCutoff) {
+        skippedOld++;
+        continue;
+      }
       const cardNo = String(p.cardNo).trim();
       const machineNo = String(p.machineNo || '1');
       const sourceId = Number.isFinite(parseInt(p.sourceId, 10)) ? parseInt(p.sourceId, 10) : null;
@@ -57,7 +70,13 @@ export const ingestPunches = async (req, res) => {
     }
 
     if (ops.length === 0) {
-      return res.json({ success: true, received: punches.length, inserted: 0, message: 'No valid rows' });
+      return res.json({
+        success: true,
+        received: punches.length,
+        inserted: 0,
+        skippedOld,
+        message: skippedOld > 0 ? 'All rows older than 6-month retention' : 'No valid rows',
+      });
     }
 
     const result = await BiometricPunch.bulkWrite(ops, { ordered: false });
@@ -71,6 +90,7 @@ export const ingestPunches = async (req, res) => {
       success: true,
       received: punches.length,
       inserted,
+      skippedOld,
       duplicates: ops.length - inserted,
       lastPunchAt: latest ? latest.punchAt : null,
     });

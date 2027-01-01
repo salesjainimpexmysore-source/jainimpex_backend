@@ -17,6 +17,22 @@
  */
 import admin from 'firebase-admin';
 import { initFirebaseAdmin } from './firebaseNotificationService.js';
+import { getCompanyConnection } from '../config/multiDatabase.js';
+import { userSchema } from '../models/User.js';
+
+const WEB_NOTIFICATION_ROUTES = {
+  order_request: '/dealer-app/order-requests',
+  sales_order: '/sales/orders',
+  leave_request: '/hrms/leave-management',
+  payment: '/se-app/collections',
+  new_dealer: '/masters/dealers',
+  expense: '/se-app/expenses',
+  delivery_completed: '/de-app/monitoring',
+  delivery_failed: '/de-app/monitoring',
+  no_punch: '/hrms-admin/absent-review',
+  po_expiring: '/purchase-orders',
+  system: '/notifications',
+};
 
 const ALL_COMPANIES = ['jain-impex', 'ridhi', 'shree-jain-impex'];
 
@@ -70,6 +86,71 @@ export const sendAdminNotification = async ({ type, title, message, priority = '
         await db.ref(`/notifications/${c}`).push(notif);
       } catch (e) {
         console.error(`adminNotification RTDB write error (${c}):`, e.message);
+      }
+
+      // Send FCM Web Push to registered admin browsers for this company (non-blocking)
+      try {
+        const conn = getCompanyConnection(c);
+        const User = conn.models.User || conn.model('User', userSchema);
+        const roleFilter = Array.isArray(data?.visibleToRoles) && data.visibleToRoles.length > 0
+          ? { $in: data.visibleToRoles }
+          : { $nin: ['dealer', 'sales_executive', 'delivery_executive'] };
+
+        const admins = await User.find({
+          status: 'Active',
+          role: roleFilter,
+          webPushTokens: { $exists: true, $ne: [] },
+        })
+          .select('webPushTokens')
+          .lean();
+
+        const tokens = [...new Set(admins.flatMap((u) => u.webPushTokens || []).filter(Boolean))];
+        if (tokens.length > 0) {
+          const targetRoute = data?.route || WEB_NOTIFICATION_ROUTES[type] || '/notifications';
+          const resp = await admin.messaging().sendEachForMulticast({
+            tokens,
+            webpush: {
+              notification: {
+                title,
+                body: message,
+                icon: '/logo.jpeg',
+                badge: '/logo.jpeg',
+                tag: `${c}_${type}`,
+              },
+              fcmOptions: {
+                link: targetRoute,
+              },
+            },
+            data: {
+              type: String(type || 'system'),
+              company: String(c),
+              route: String(targetRoute),
+              title: String(title || ''),
+              body: String(message || ''),
+            },
+          });
+
+          // Prune expired/invalid web push tokens automatically
+          const invalidTokens = [];
+          resp.responses.forEach((r, idx) => {
+            if (
+              !r.success &&
+              ['messaging/registration-token-not-registered', 'messaging/invalid-registration-token'].includes(
+                r.error?.code
+              )
+            ) {
+              invalidTokens.push(tokens[idx]);
+            }
+          });
+          if (invalidTokens.length > 0) {
+            await User.updateMany(
+              { webPushTokens: { $in: invalidTokens } },
+              { $pull: { webPushTokens: { $in: invalidTokens } } }
+            );
+          }
+        }
+      } catch (pushErr) {
+        console.warn(`adminNotification Web Push error (${c}):`, pushErr.message);
       }
     }
   } catch (e) {

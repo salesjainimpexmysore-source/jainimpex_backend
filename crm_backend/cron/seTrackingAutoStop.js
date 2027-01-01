@@ -13,6 +13,7 @@ import admin from 'firebase-admin';
 import { getCompanyConnection } from '../config/multiDatabase.js';
 import { userSchema } from '../models/User.js';
 import { attendanceSchema as seAttendanceSchema } from '../SalesExecutiveAppBackend/models/Attendance.js';
+import { deAttendanceSchema } from '../DeliveryExecutiveAppBackend/models/DEAttendance.js';
 import { attendanceSchema as hrmsAttendanceSchema } from '../models/Attendance.js';
 import { employeeSchema } from '../models/Employee.js';
 
@@ -41,23 +42,25 @@ const markAllSEsOffline = async () => {
 
   let marked = 0;
   for (const company of ALL_COMPANIES) {
-    try {
-      const snap = await db.ref(`/se-tracking/${company}`).once('value');
-      const users = snap.val();
-      if (!users) continue;
+    for (const rootPath of ['/se-tracking', '/tracking']) {
+      try {
+        const snap = await db.ref(`${rootPath}/${company}`).once('value');
+        const users = snap.val();
+        if (!users) continue;
 
-      for (const userId of Object.keys(users)) {
-        const userData = users[userId];
-        if (userData.status === 'active' || userData.status === 'gps_off') {
-          await db.ref(`/se-tracking/${company}/${userId}`).update({
-            status: 'offline',
-            lastUpdated: admin.database.ServerValue.TIMESTAMP,
-          });
-          marked++;
+        for (const userId of Object.keys(users)) {
+          const userData = users[userId];
+          if (userData.status === 'active' || userData.status === 'gps_off') {
+            await db.ref(`${rootPath}/${company}/${userId}`).update({
+              status: 'offline',
+              lastUpdated: admin.database.ServerValue.TIMESTAMP,
+            });
+            marked++;
+          }
         }
+      } catch (e) {
+        console.error(`[SE_AUTO_STOP] Firebase error for ${rootPath}/${company}:`, e.message);
       }
-    } catch (e) {
-      console.error(`[SE_AUTO_STOP] Firebase error for ${company}:`, e.message);
     }
   }
   return marked;
@@ -83,6 +86,13 @@ const autoCloseAttendance = async () => {
       checkInTime: { $ne: null },
       checkOutTime: null,
     });
+
+    // Also close open DEAttendance records at 11:59 PM IST
+    const DEAttendance = masterConn.models.DEAttendance || masterConn.model('DEAttendance', deAttendanceSchema);
+    await DEAttendance.updateMany(
+      { date: today, checkInTime: { $ne: null }, checkOutTime: null },
+      { $set: { checkOutTime: new Date(), notes: 'Auto-checked out at 11:59 PM IST' } }
+    );
 
     if (openRecords.length === 0) return 0;
 

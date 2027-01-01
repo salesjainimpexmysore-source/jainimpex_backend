@@ -1,7 +1,9 @@
 import express from 'express';
 import {
   createNotification,
-  createDealerNotification
+  createDealerNotification,
+  registerWebPushToken,
+  removeWebPushToken
 } from '../controllers/notificationController.js';
 import { protect } from '../middleware/authMiddleware.js';
 import { attachCompanyDB } from '../middleware/companyMiddleware.js';
@@ -18,6 +20,10 @@ router.post('/', logActivity("Notifications", "Created notification", "CREATE"),
 
 // Create notification for specific dealer
 router.post('/dealer/:dealerId', logActivity("Notifications", "Created dealer notification", "CREATE"), createDealerNotification);
+
+// Web Push token registration (CRM Web background notifications)
+router.post('/web-push-token', registerWebPushToken);
+router.delete('/web-push-token', removeWebPushToken);
 
 export default router;
 

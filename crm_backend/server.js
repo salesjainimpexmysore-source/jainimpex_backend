@@ -142,6 +142,7 @@ import sePostCheckoutRoutes from './SalesExecutiveAppBackend/routes/postCheckout
 
 // Delivery Executive App Routes
 import deAuthRoutes from './DeliveryExecutiveAppBackend/routes/authRoutes.js';
+import deAttendanceRoutes from './DeliveryExecutiveAppBackend/routes/attendanceRoutes.js';
 import deAssignmentRoutes from './DeliveryExecutiveAppBackend/routes/assignmentRoutes.js';
 import dePaymentRoutes from './DeliveryExecutiveAppBackend/routes/paymentRoutes.js';
 import deRoutePlanRoutes from './DeliveryExecutiveAppBackend/routes/routePlanRoutes.js';
@@ -487,6 +488,7 @@ if (useCluster && cluster.isPrimary) {
 
   // Delivery Executive App Routes (separate API prefix for DE app)
   app.use('/api/de/auth', deAuthRoutes);
+  app.use('/api/de/attendance', deAttendanceRoutes);
   app.use('/api/de/assignments', deAssignmentRoutes);
   app.use('/api/de/payments', dePaymentRoutes);
   app.use('/api/de/route-plan', deRoutePlanRoutes);

@@ -88,11 +88,12 @@ export const getEmployees = async (req, res) => {
     const filter = {};
 
     if (search) {
+      const safeSearch = String(search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       filter.$or = [
-        { name: { $regex: search, $options: "i" } },
-        { empId: { $regex: search, $options: "i" } },
-        { designation: { $regex: search, $options: "i" } },
-        { department: { $regex: search, $options: "i" } },
+        { name: { $regex: safeSearch, $options: "i" } },
+        { empId: { $regex: safeSearch, $options: "i" } },
+        { designation: { $regex: safeSearch, $options: "i" } },
+        { department: { $regex: safeSearch, $options: "i" } },
       ];
     }
 
@@ -177,6 +178,7 @@ export const createEmployee = async (req, res) => {
       empId: empIdInput, // manual empId (optional) — matches biometric card no
       biometricCardNo: bioCardInput, // selected from the device card list
       isSalesExecutive,
+      isDeliveryExecutive,
       linkedUserId,
       designation,
       department,
@@ -314,6 +316,7 @@ export const createEmployee = async (req, res) => {
       empId,
       biometricCardNo: bioCard,
       isSalesExecutive: isSalesExecutive === 'true' || isSalesExecutive === true,
+      isDeliveryExecutive: isDeliveryExecutive === 'true' || isDeliveryExecutive === true,
       linkedUserId: linkedUserId || null,
       designation: designation.trim(),
       department: department.trim(),
@@ -375,16 +378,7 @@ export const createEmployee = async (req, res) => {
       faceImage: employee.faceImage ? "Uploaded" : "Not uploaded",
     });
 
-    // Immediately replay any existing unmapped biometric punches for this employee
-    const cardCandidates = [employee.biometricCardNo, employee.empId].filter(Boolean);
-    if (cardCandidates.length > 0) {
-      try {
-        await processBiometricPunches(req.dbConnection, { cardNumbers: cardCandidates });
-      } catch (syncErr) {
-        console.warn("Non-blocking biometric replay on createEmployee:", syncErr.message);
-      }
-    }
-
+    // Return response immediately, then replay any existing unmapped biometric punches in background
     res.status(201).json({
       success: true,
       message: "Employee registered successfully",
@@ -417,6 +411,15 @@ export const createEmployee = async (req, res) => {
         updatedAt: employee.updatedAt,
       },
     });
+
+    const cardCandidates = [employee.biometricCardNo, employee.empId].filter(Boolean);
+    if (cardCandidates.length > 0) {
+      setImmediate(() => {
+        processBiometricPunches(req.dbConnection, { cardNumbers: cardCandidates }).catch((syncErr) => {
+          console.warn("Non-blocking biometric replay on createEmployee:", syncErr.message);
+        });
+      });
+    }
   } catch (error) {
     console.error("Create employee error:", error);
 
@@ -476,6 +479,7 @@ export const updateEmployee = async (req, res) => {
       empId: empIdInput, // allow editing to match biometric card no
       biometricCardNo: bioCardInput, // selected from device card list
       isSalesExecutive: isSEInput,
+      isDeliveryExecutive: isDEInput,
       linkedUserId: linkedUserIdInput,
       designation,
       department,
@@ -565,6 +569,9 @@ export const updateEmployee = async (req, res) => {
     // SE link update
     if (isSEInput !== undefined) {
       updateData.isSalesExecutive = isSEInput === 'true' || isSEInput === true;
+    }
+    if (isDEInput !== undefined) {
+      updateData.isDeliveryExecutive = isDEInput === 'true' || isDEInput === true;
     }
     if (linkedUserIdInput !== undefined) {
       updateData.linkedUserId = linkedUserIdInput || null;
@@ -680,15 +687,7 @@ export const updateEmployee = async (req, res) => {
         await employee.save();
       }
 
-      // Immediately replay any existing unmapped biometric punches for this employee
-      const cardCandidates = [employee.biometricCardNo, employee.empId].filter(Boolean);
-      if (cardCandidates.length > 0) {
-        try {
-          await processBiometricPunches(req.dbConnection, { cardNumbers: cardCandidates });
-        } catch (syncErr) {
-          console.warn("Non-blocking biometric replay on updateEmployee:", syncErr.message);
-        }
-      }
+      // Biometric replay runs in background below after response
     }
 
     res.json({
@@ -723,6 +722,17 @@ export const updateEmployee = async (req, res) => {
         updatedAt: employee.updatedAt,
       },
     });
+
+    if (biometricCardNoInput !== undefined || empIdInput !== undefined) {
+      const cardCandidates = [employee.biometricCardNo, employee.empId].filter(Boolean);
+      if (cardCandidates.length > 0) {
+        setImmediate(() => {
+          processBiometricPunches(req.dbConnection, { cardNumbers: cardCandidates }).catch((syncErr) => {
+            console.warn("Non-blocking biometric replay on updateEmployee:", syncErr.message);
+          });
+        });
+      }
+    }
   } catch (error) {
     console.error("Update employee error:", error);
 

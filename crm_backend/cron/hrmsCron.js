@@ -16,6 +16,8 @@ import { employeeSchema } from '../models/Employee.js';
 import { attendanceSchema } from '../models/Attendance.js';
 import { holidaySchema } from '../models/Holiday.js';
 import { processBiometricPunches, finalizeDayAttendance } from '../utils/biometricAttendance.js';
+import { biometricPunchSchema } from '../models/BiometricPunch.js';
+import { getBiometricRetentionCutoff } from '../controllers/biometricController.js';
 import {
   ABSENT_REVIEW_GRACE_DAYS,
   getAbsentReviewPolicyBounds,
@@ -355,8 +357,29 @@ const runAbsentReview = async () => {
   }
 };
 
+export const cleanupOldBiometricPunches = async () => {
+  const cutoff = getBiometricRetentionCutoff();
+  let totalDeleted = 0;
+  for (const company of COMPANIES) {
+    try {
+      const conn = getCompanyConnection(company);
+      const BiometricPunch = conn.models.BiometricPunch || conn.model('BiometricPunch', biometricPunchSchema);
+      const res = await BiometricPunch.deleteMany({ punchAt: { $lt: cutoff } });
+      if (res.deletedCount > 0) {
+        totalDeleted += res.deletedCount;
+        console.log(`🧹 [biometric-cleanup/${company}] deleted ${res.deletedCount} punches older than ${cutoff.toISOString()}`);
+      }
+    } catch (e) {
+      console.error(`   ${company} biometric cleanup error:`, e.message);
+    }
+  }
+  return totalDeleted;
+};
+
 export const startHrmsCrons = () => {
   cron.schedule('5 0 * * *', runAccrualAllCompanies, { timezone: 'Asia/Kolkata' });
+  // Biometric 6-month rolling cleanup (daily 02:15 IST — deletes punches older than 6 calendar months)
+  cron.schedule('15 2 * * *', cleanupOldBiometricPunches, { timezone: 'Asia/Kolkata' });
   // No-punch alert check every 5 minutes
   cron.schedule('*/5 * * * *', runNoPunchAlert, { timezone: 'Asia/Kolkata' });
   // Biometric Phase 2: convert raw punches -> attendance every 5 minutes

@@ -290,6 +290,10 @@ const employeeSchema = new mongoose.Schema({
     type: Boolean,
     default: false
   },
+  isDeliveryExecutive: {
+    type: Boolean,
+    default: false
+  },
   linkedUserId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User',

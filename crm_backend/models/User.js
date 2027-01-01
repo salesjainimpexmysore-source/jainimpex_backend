@@ -146,6 +146,11 @@ const userSchema = new mongoose.Schema({
     type: String,
     default: null,
   },
+  // Web Push FCM tokens (CRM Web browsers — desktop/mobile Chrome)
+  webPushTokens: {
+    type: [String],
+    default: [],
+  },
   // Single-session enforcement — only one device can be logged in at a time
   activeSessionId: {
     type: String,

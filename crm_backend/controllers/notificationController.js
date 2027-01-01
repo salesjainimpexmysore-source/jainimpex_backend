@@ -1,5 +1,6 @@
 import { notificationSchema } from '../models/Notification.js';
 import { dealerSchema } from '../models/Dealer.js';
+import { userSchema } from '../models/User.js';
 import { protect } from '../middleware/authMiddleware.js';
 
 // Helper function to get models for the current company database
@@ -124,6 +125,44 @@ export const createDealerNotification = async (req, res) => {
       message: 'Error creating notification',
       error: error.message
     });
+  }
+};
+
+// @desc    Save browser FCM Web Push token for the logged-in CRM user
+// @route   POST /api/notifications/web-push-token
+// @access  Private
+export const registerWebPushToken = async (req, res) => {
+  try {
+    const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+    if (!token) {
+      return res.status(400).json({ success: false, message: 'Web push token is required' });
+    }
+    const User = req.dbConnection.models.User || req.dbConnection.model('User', userSchema);
+    await User.findByIdAndUpdate(req.user._id, {
+      $addToSet: { webPushTokens: token },
+    });
+    res.json({ success: true, message: 'Web push token registered' });
+  } catch (error) {
+    console.error('Error registering web push token:', error);
+    res.status(500).json({ success: false, message: 'Failed to register web push token' });
+  }
+};
+
+// @desc    Remove browser FCM Web Push token on logout
+// @route   DELETE /api/notifications/web-push-token
+// @access  Private
+export const removeWebPushToken = async (req, res) => {
+  try {
+    const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+    if (token) {
+      const User = req.dbConnection.models.User || req.dbConnection.model('User', userSchema);
+      await User.findByIdAndUpdate(req.user._id, {
+        $pull: { webPushTokens: token },
+      });
+    }
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ success: false, message: 'Failed to remove web push token' });
   }
 };
 
