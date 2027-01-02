@@ -17,7 +17,80 @@ import mongoose from "mongoose";
 import {
   buildProductSearchConditions,
   buildSeparatorInsensitivePattern,
+  buildPhoneticSearchPattern,
+  tokenizeProductSearch,
 } from "../utils/productSearch.js";
+
+/**
+ * Builds a token-aware MongoDB filter across product fields and related
+ * Category/Subcategory/Brand/ExtendedSubcategory names so queries like
+ * "supreme elbow" match even when "Supreme" is only in the Brand field.
+ */
+const buildExpandedProductSearchFilter = async (
+  search,
+  { Category, Subcategory, Brand, ExtendedSubcategory },
+  fields,
+  includeExtended = true
+) => {
+  const tokens = tokenizeProductSearch(search);
+  if (tokens.length === 0) return null;
+
+  const buildSingleTokenOr = async (token) => {
+    const pattern = buildPhoneticSearchPattern(token);
+    if (!pattern) return [];
+
+    const fieldConditions = fields.map((field) => ({
+      [field]: { $regex: pattern, $options: "i" },
+    }));
+
+    const queries = [
+      Category.find({ name: { $regex: pattern, $options: "i" } }).select("_id"),
+      Subcategory.find({ name: { $regex: pattern, $options: "i" } }).select("_id"),
+      Brand.find({ name: { $regex: pattern, $options: "i" } }).select("_id"),
+    ];
+    if (includeExtended && ExtendedSubcategory) {
+      for (let lvl = 1; lvl <= 5; lvl += 1) {
+        queries.push(
+          ExtendedSubcategory.find({
+            name: { $regex: pattern, $options: "i" },
+            level: lvl,
+          }).select("_id")
+        );
+      }
+    }
+
+    const results = await Promise.all(queries);
+    const [matchingCategories, matchingSubcategories, matchingBrands, ...extResults] = results;
+
+    const orList = [...fieldConditions];
+    if (matchingCategories.length > 0) {
+      orList.push({ category: { $in: matchingCategories.map((c) => c._id) } });
+    }
+    if (matchingSubcategories.length > 0) {
+      orList.push({ subcategory: { $in: matchingSubcategories.map((s) => s._id) } });
+    }
+    if (matchingBrands.length > 0) {
+      orList.push({ brand: { $in: matchingBrands.map((b) => b._id) } });
+    }
+    extResults.forEach((ext, idx) => {
+      if (ext.length > 0) {
+        orList.push({ [`subcategory${idx + 1}`]: { $in: ext.map((e) => e._id) } });
+      }
+    });
+    return orList;
+  };
+
+  if (tokens.length === 1) {
+    const orList = await buildSingleTokenOr(tokens[0]);
+    return orList.length > 0 ? { $or: orList } : null;
+  }
+
+  const perTokenOrs = (await Promise.all(tokens.map(buildSingleTokenOr)))
+    .filter((orList) => orList.length > 0)
+    .map((orList) => ({ $or: orList }));
+
+  return perTokenOrs.length > 0 ? { $and: perTokenOrs } : null;
+};
 import {
   uploadProductImageToImageKit,
   deleteImageKitUrls,
@@ -73,70 +146,15 @@ export const getProducts = async (req, res) => {
 
     const filter = {};
 
-    // Enhanced search filter - searches across explicit product identity fields
-    const productSearchPattern = buildSeparatorInsensitivePattern(search);
-    if (productSearchPattern) {
-      const productSearchConditions = buildProductSearchConditions(search, [
-        "productCode",
-        "itemName",
-        "aliasName",
-        "description",
-        "HSNCode",
-      ]);
-
-      // First, try to find matching categories, subcategories, and brands by name
-      const [
-        matchingCategories,
-        matchingSubcategories,
-        matchingBrands,
-        matchingExtended1,
-        matchingExtended2,
-        matchingExtended3,
-        matchingExtended4,
-        matchingExtended5,
-      ] = await Promise.all([
-        Category.find({ name: { $regex: productSearchPattern, $options: "i" } }).select("_id"),
-        Subcategory.find({ name: { $regex: productSearchPattern, $options: "i" } }).select("_id"),
-        Brand.find({ name: { $regex: productSearchPattern, $options: "i" } }).select("_id"),
-        ExtendedSubcategory.find({ name: { $regex: productSearchPattern, $options: "i" }, level: 1 }).select("_id"),
-        ExtendedSubcategory.find({ name: { $regex: productSearchPattern, $options: "i" }, level: 2 }).select("_id"),
-        ExtendedSubcategory.find({ name: { $regex: productSearchPattern, $options: "i" }, level: 3 }).select("_id"),
-        ExtendedSubcategory.find({ name: { $regex: productSearchPattern, $options: "i" }, level: 4 }).select("_id"),
-        ExtendedSubcategory.find({ name: { $regex: productSearchPattern, $options: "i" }, level: 5 }).select("_id"),
-      ]);
-
-      const categoryIds = matchingCategories.map((c) => c._id);
-      const subcategoryIds = matchingSubcategories.map((s) => s._id);
-      const brandIds = matchingBrands.map((b) => b._id);
-      const extended1Ids = matchingExtended1.map((e) => e._id);
-      const extended2Ids = matchingExtended2.map((e) => e._id);
-      const extended3Ids = matchingExtended3.map((e) => e._id);
-      const extended4Ids = matchingExtended4.map((e) => e._id);
-      const extended5Ids = matchingExtended5.map((e) => e._id);
-
-      filter.$or = [
-        ...productSearchConditions,
-        ...(categoryIds.length > 0 ? [{ category: { $in: categoryIds } }] : []),
-        ...(subcategoryIds.length > 0
-          ? [{ subcategory: { $in: subcategoryIds } }]
-          : []),
-        ...(brandIds.length > 0 ? [{ brand: { $in: brandIds } }] : []),
-        ...(extended1Ids.length > 0
-          ? [{ subcategory1: { $in: extended1Ids } }]
-          : []),
-        ...(extended2Ids.length > 0
-          ? [{ subcategory2: { $in: extended2Ids } }]
-          : []),
-        ...(extended3Ids.length > 0
-          ? [{ subcategory3: { $in: extended3Ids } }]
-          : []),
-        ...(extended4Ids.length > 0
-          ? [{ subcategory4: { $in: extended4Ids } }]
-          : []),
-        ...(extended5Ids.length > 0
-          ? [{ subcategory5: { $in: extended5Ids } }]
-          : []),
-      ];
+    // Enhanced search filter - token-aware across product fields & related masters
+    const searchFilter = await buildExpandedProductSearchFilter(
+      search,
+      { Category, Subcategory, Brand, ExtendedSubcategory },
+      ["productCode", "itemName", "aliasName", "description", "HSNCode"],
+      true
+    );
+    if (searchFilter) {
+      Object.assign(filter, searchFilter);
     }
 
     // Category filter
@@ -1450,19 +1468,14 @@ export const getPriceList = async (req, res) => {
 
     const filter = {};
 
-    const productSearchPattern = buildSeparatorInsensitivePattern(search);
-    if (productSearchPattern) {
-      const [matchingCategories, matchingSubcategories, matchingBrands] = await Promise.all([
-        Category.find({ name: { $regex: productSearchPattern, $options: "i" } }).select("_id"),
-        Subcategory.find({ name: { $regex: productSearchPattern, $options: "i" } }).select("_id"),
-        Brand.find({ name: { $regex: productSearchPattern, $options: "i" } }).select("_id"),
-      ]);
-      filter.$or = [
-        ...buildProductSearchConditions(search, ["productCode", "itemName", "aliasName"]),
-        ...(matchingCategories.length ? [{ category: { $in: matchingCategories.map(c => c._id) } }] : []),
-        ...(matchingSubcategories.length ? [{ subcategory: { $in: matchingSubcategories.map(s => s._id) } }] : []),
-        ...(matchingBrands.length ? [{ brand: { $in: matchingBrands.map(b => b._id) } }] : []),
-      ];
+    const priceListSearchFilter = await buildExpandedProductSearchFilter(
+      search,
+      { Category, Subcategory, Brand },
+      ["productCode", "itemName", "aliasName"],
+      false
+    );
+    if (priceListSearchFilter) {
+      Object.assign(filter, priceListSearchFilter);
     }
 
     if (brand) filter.brand = brand;
