@@ -40,6 +40,7 @@ import {
 } from '../services/dealerCreditService.js';
 import schemeEngine from '../services/schemeEngine.js';
 import { resolveCreditDays, addCreditDays } from '../utils/creditTerms.js';
+import { calculateProductFilter } from '../utils/dealerProductPermissions.js';
 
 // Helper function to get models from company-specific connection
 const getModels = (dbConnection) => {
@@ -234,15 +235,48 @@ const canonicalizeSalesOrderProducts = async ({ products, dealer, dbConnection, 
   const bypassLevelPermission = false;
   const allowedDiscountLevels = actor?.allowedDiscountLevels || [];
 
+  const uniqueProductIds = [...new Set(
+    (products || [])
+      .map((item) => item.product?._id || item.product || item.productId)
+      .filter(Boolean)
+      .map(String)
+  )];
+  const productDocs = uniqueProductIds.length > 0
+    ? await Product.find({ _id: { $in: uniqueProductIds } })
+      .select('itemName productCode HSNCode internalRate brand category subcategory subcategory1 subcategory2 subcategory3 subcategory4 subcategory5 gst mrp totalAmount rateSlabs salesType')
+      .lean()
+    : [];
+  const productMap = new Map(productDocs.map((doc) => [String(doc._id), doc]));
+
+  let allowedProductIdSet = null;
+  if (dealer?.allowedBrands?.length > 0) {
+    const nonFreeProductIds = (products || [])
+      .filter((item) => item?.isSchemeFreeItem !== true)
+      .map((item) => item.product?._id || item.product || item.productId)
+      .filter(Boolean);
+    if (nonFreeProductIds.length > 0) {
+      const permissionFilter = await calculateProductFilter(dealer, dbConnection);
+      const allowedDocs = await Product.find({
+        ...permissionFilter,
+        _id: { $in: nonFreeProductIds }
+      }).select('_id').lean();
+      allowedProductIdSet = new Set(allowedDocs.map((doc) => String(doc._id)));
+    }
+  }
+
   return Promise.all((products || []).map(async (submittedItem) => {
     const productId = submittedItem.product?._id || submittedItem.product || submittedItem.productId;
-    const product = await Product.findById(productId)
-      .select('itemName productCode HSNCode internalRate brand category subcategory subcategory1 subcategory2 subcategory3 subcategory4 subcategory5 gst rateSlabs salesType')
-      .lean();
+    const product = productMap.get(String(productId));
     if (!product) {
       throw createDiscountPolicyError(
         `Product not found for sales order line ${submittedItem.productName || productId}`,
         'PRODUCT_NOT_FOUND'
+      );
+    }
+    if (allowedProductIdSet && submittedItem.isSchemeFreeItem !== true && !allowedProductIdSet.has(String(product._id))) {
+      throw createDiscountPolicyError(
+        `Product ${product.itemName} is not permitted for dealer ${dealer?.name || dealer?._id || ''}.`,
+        'DEALER_PRODUCT_NOT_ALLOWED'
       );
     }
 
@@ -313,11 +347,21 @@ const canonicalizeSalesOrderProducts = async ({ products, dealer, dbConnection, 
     }
 
     const quantity = Number(submittedItem.quantity || 0);
-    const unitPrice = Number(submittedItem.unitPrice ?? product.rateSlabs?.[0]?.rate ?? 0);
+    const isFreeSchemeLine = submittedItem.isSchemeFreeItem === true;
+    const gstRate = isFreeSchemeLine ? 0 : Number(product.gst ?? 0);
+    const dbBaseRate = Number(product.rateSlabs?.[0]?.rate || 0);
+    const dbMrpPrice = Number(
+      product.mrp
+      || product.totalAmount
+      || (dbBaseRate > 0 ? dbBaseRate * (1 + gstRate / 100) : 0)
+    );
+    const unitPrice = isFreeSchemeLine
+      ? 0
+      : (dbMrpPrice > 0 ? Number(dbMrpPrice.toFixed(2)) : Number(submittedItem.unitPrice ?? 0));
     const calculation = calculateDiscountLine({
       baseAmount: quantity * unitPrice,
       stages,
-      gstPercentage: Number(submittedItem.gst ?? product.gst ?? 0),
+      gstPercentage: gstRate,
       promisedEffectiveDiscountPercentage: submittedItem.promisedEffectiveDiscountPercentage,
       masterDiscountCap: mapping?.masterDiscountCap ?? null,
       combinedLevelDiscountCap,
@@ -373,7 +417,7 @@ const canonicalizeSalesOrderProducts = async ({ products, dealer, dbConnection, 
       internalRate: product.internalRate || null,
       quantity,
       unitPrice,
-      gst: Number(submittedItem.gst ?? product.gst ?? 0),
+      gst: gstRate,
       salesType: submittedItem.salesType || product.salesType || 'Regular Sale',
       selectedDiscountLevels,
       manualDiscountLevels,
@@ -1474,6 +1518,7 @@ export const createSalesOrder = async (req, res) => {
       createdBy: req.user._id,
       // Idempotency token (null for legacy clients that do not send one).
       clientRequestId: clientRequestId || null,
+      ...(req.body.orderGroupId ? { orderGroupId: String(req.body.orderGroupId).trim() } : {}),
       // Out-of-stock fields
       isOutOfStock: isOutOfStock || false,
       stockValidation: stockValidation || [],
@@ -2173,25 +2218,16 @@ OR wait for stock to arrive and this order will be auto-processed.`,
 
     await salesOrder.save();
 
-    if (['Confirmed', 'Delivered', 'Cancelled', 'Rejected'].includes(status)) {
-      try {
-        await StockArrivalService.refreshStockKeys(
-          salesOrder.products
-            .filter((line) => line.product && line.warehouse)
-            .map((line) => ({ productId: line.product, warehouseId: line.warehouse })),
-          req.dbConnection
-        );
-      } catch (refreshError) {
-        console.error('Post-transition stock queue refresh failed:', refreshError.message);
-      }
-    }
+    // Populate updated order for response (projected product fields for speed)
+    const updatedOrder = await SalesOrder.findById(id)
+      .populate("dealer", "name code contactPerson phone email address dealerType")
+      .populate("region", "name")
+      .populate("products.product", "itemName productCode HSNCode mrp gst salesType unit alternateUnit alternateUnitQuantity")
+      .populate("products.warehouse", "name")
+      .populate("approvedBy", "name email")
+      .populate("createdBy", "name email");
 
     // RELEASE SCHEME CONTRIBUTIONS on cancel/reject.
-    //
-    // Deliberately NOT gated on `originalStatus`: contributions are recorded when
-    // the order is CREATED, so even a Pending order that is cancelled still holds
-    // them. Left in place, a cumulative scheme keeps counting goods that were
-    // never delivered, and the dealer can cross a slab on a cancelled order.
     if (status === 'Cancelled' || status === 'Rejected') {
       try {
         const released = await schemeEngine.releaseOrderContributions(req.dbConnection, {
@@ -2206,9 +2242,6 @@ OR wait for stock to arrive and this order will be auto-processed.`,
           );
         }
       } catch (schemeError) {
-        // Best-effort, matching the stock and ledger reversals below: the status
-        // change is already saved, so throwing here would report a failure for a
-        // change that did happen. Log loudly — progress is now overstated.
         console.error(
           `❌ Scheme contribution release FAILED for ${status.toLowerCase()} order `
           + `${salesOrder.orderNumber} — cumulative progress is overstated until repaired:`,
@@ -2217,20 +2250,9 @@ OR wait for stock to arrive and this order will be auto-processed.`,
       }
     }
 
-    // NOTE: Credit limit blocking moved to invoice approval stage
-    // Sales orders no longer block credit limit on confirmation
-    // Credit limit is blocked when invoice is approved, not when order is confirmed
-
-    // REMOVE/REVERSE LEDGER ENTRY when order is CANCELLED or REJECTED (if it was previously Confirmed)
-    // NOTE: This is kept for backward compatibility with old orders that had ledger entries
+    // REVERSE LEDGER ENTRY when order is CANCELLED or REJECTED (legacy backward compatibility)
     if ((status === "Cancelled" || status === "Rejected") && stockReservedStatuses.includes(originalStatus)) {
       try {
-        console.log(`💳 Checking for ledger entry to reverse for order ${salesOrder.orderNumber}`);
-
-
-
-
-        // Check if there's a ledger entry for this order (old orders might have one)
         const existingLedgerEntry = await DealerLedger.findOne({
           dealer: salesOrder.dealer,
           transactionType: "Order Confirmed",
@@ -2238,14 +2260,8 @@ OR wait for stock to arrive and this order will be auto-processed.`,
         });
 
         if (existingLedgerEntry) {
-          console.log(`✅ Found existing ledger entry to reverse`);
-
-          // Get dealer details
           const dealer = await Dealer.findById(salesOrder.dealer);
-          if (!dealer) {
-            console.error(`❌ Dealer not found for order ${salesOrder.orderNumber}`);
-          } else {
-            // Create reverse ledger entry to unblock credit limit
+          if (dealer) {
             const reverseLedgerEntry = new DealerLedger({
               dealer: salesOrder.dealer,
               dealerName: dealer.name,
@@ -2254,73 +2270,75 @@ OR wait for stock to arrive and this order will be auto-processed.`,
               transactionType: "Order Confirmed - Reversed",
               salesType: salesOrder.salesType || 'Regular Sale',
               debitAmount: 0,
-              creditAmount: salesOrder.totalAmount, // Decrease outstanding (unblock credit)
+              creditAmount: salesOrder.totalAmount,
               description: `Order ${status} - ${salesOrder.orderNumber}`,
               remarks: `Credit limit unblocked - order ${salesOrder.orderNumber} was ${status.toLowerCase()}. Amount released: ₹${salesOrder.totalAmount.toLocaleString()}`,
               status: "Active",
               createdBy: req.user._id
             });
-
             await reverseLedgerEntry.save();
-            console.log(`✅ Reverse ledger entry created - Credit limit unblocked: ₹${salesOrder.totalAmount.toLocaleString()} for order ${salesOrder.orderNumber}`);
-            console.log(`   Running Balance: ₹${reverseLedgerEntry.runningBalance.toLocaleString()}`);
           }
-        } else {
-          console.log(`ℹ️ No ledger entry found for order ${salesOrder.orderNumber} - nothing to reverse`);
         }
       } catch (ledgerError) {
         console.error('❌ Error creating reverse ledger entry:', ledgerError);
-        // Don't fail the request if ledger creation fails
       }
     }
 
-    // Create notification for dealer about status change (for any status change)
-    if (originalStatus !== status) {
-      try {
-        const statusMessages = {
-          'Confirmed': `Your order ${salesOrder.orderNumber} has been confirmed.`,
-          'Processing': `Your order ${salesOrder.orderNumber} is now being processed.`,
-          'In Transit': `Your order ${salesOrder.orderNumber} is in transit.`,
-          'Delivered': `Your order ${salesOrder.orderNumber} has been delivered.`,
-          'Rejected': `Your order ${salesOrder.orderNumber} has been rejected.`,
-          'Cancelled': `Your order ${salesOrder.orderNumber} has been cancelled.`
-        };
+    res.json({
+      success: true,
+      message: `Order ${status.toLowerCase()} successfully`,
+      salesOrder: updatedOrder
+    });
 
-        const statusTitles = {
-          'Confirmed': 'Order Confirmed',
-          'Processing': 'Order Processing',
-          'In Transit': 'Order In Transit',
-          'Delivered': 'Order Delivered',
-          'Rejected': 'Order Rejected',
-          'Cancelled': 'Order Cancelled'
-        };
-
-        const message = statusMessages[status] || `Your order ${salesOrder.orderNumber} status has been updated to ${status}.`;
-        const title = statusTitles[status] || `Order ${status}`;
-
-        // Determine priority based on status
-        let priority = 'medium';
-        if (status === 'Delivered' || status === 'Confirmed') {
-          priority = 'high';
-        } else if (status === 'Rejected' || status === 'Cancelled') {
-          priority = 'high';
-        }
-
-        // Create and save notification
-        await Notification.create({
-          dealer: salesOrder.dealer,
-          type: 'order_status',
-          title: title,
-          message: message,
-          orderId: salesOrder._id,
-          orderNumber: salesOrder.orderNumber,
-          status: status,
-          read: false,
-          priority: priority
-        });
-
-        // Send push notification to dealer
+    // Run stock queue refresh & dealer notifications asynchronously after response
+    setImmediate(async () => {
+      if (['Confirmed', 'Delivered', 'Cancelled', 'Rejected'].includes(status)) {
         try {
+          await StockArrivalService.refreshStockKeys(
+            salesOrder.products
+              .filter((line) => line.product && line.warehouse)
+              .map((line) => ({ productId: line.product, warehouseId: line.warehouse })),
+            req.dbConnection
+          );
+        } catch (refreshError) {
+          console.error('Post-transition stock queue refresh failed:', refreshError.message);
+        }
+      }
+
+      if (originalStatus !== status) {
+        try {
+          const statusMessages = {
+            'Confirmed': `Your order ${salesOrder.orderNumber} has been confirmed.`,
+            'Processing': `Your order ${salesOrder.orderNumber} is now being processed.`,
+            'In Transit': `Your order ${salesOrder.orderNumber} is in transit.`,
+            'Delivered': `Your order ${salesOrder.orderNumber} has been delivered.`,
+            'Rejected': `Your order ${salesOrder.orderNumber} has been rejected.`,
+            'Cancelled': `Your order ${salesOrder.orderNumber} has been cancelled.`
+          };
+          const statusTitles = {
+            'Confirmed': 'Order Confirmed',
+            'Processing': 'Order Processing',
+            'In Transit': 'Order In Transit',
+            'Delivered': 'Order Delivered',
+            'Rejected': 'Order Rejected',
+            'Cancelled': 'Order Cancelled'
+          };
+          const message = statusMessages[status] || `Your order ${salesOrder.orderNumber} status has been updated to ${status}.`;
+          const title = statusTitles[status] || `Order ${status}`;
+          const priority = ['Delivered', 'Confirmed', 'Rejected', 'Cancelled'].includes(status) ? 'high' : 'medium';
+
+          await Notification.create({
+            dealer: salesOrder.dealer,
+            type: 'order_status',
+            title,
+            message,
+            orderId: salesOrder._id,
+            orderNumber: salesOrder.orderNumber,
+            status,
+            read: false,
+            priority
+          });
+
           const dealerForPush = await Dealer.findById(salesOrder.dealer).select('fcmToken').lean();
           if (dealerForPush?.fcmToken) {
             await sendPushNotification({
@@ -2335,30 +2353,10 @@ OR wait for stock to arrive and this order will be auto-processed.`,
               },
             });
           }
-        } catch (pushErr) {
-          console.error('Push notification error (non-fatal):', pushErr.message);
+        } catch (notificationError) {
+          console.error('Post-status notification error (non-fatal):', notificationError.message);
         }
-
-        console.log(`📧 Notification created for dealer ${salesOrder.dealer}: ${message} (Status changed from ${originalStatus} to ${status})`);
-      } catch (notificationError) {
-        console.error('Error creating notification:', notificationError);
-        // Don't fail the request if notification fails
       }
-    }
-
-    // Populate updated order for response
-    const updatedOrder = await SalesOrder.findById(id)
-      .populate("dealer", "name code contactPerson phone email address dealerType")
-      .populate("region", "name")
-      .populate("products.product")
-      .populate("products.warehouse", "name")
-      .populate("approvedBy", "name email")
-      .populate("createdBy", "name email");
-
-    res.json({
-      success: true,
-      message: `Order ${status.toLowerCase()} successfully`,
-      salesOrder: updatedOrder
     });
   } catch (error) {
     console.error("Update Sales Order Status Error:", error);
@@ -4830,6 +4828,18 @@ export const expireOrderNow = async (req, res) => {
         code: 'SALES_ORDER_EXPIRY_CONFLICT',
         message: 'Sales Order changed while expiry was being applied. Refresh and try again.'
       });
+    }
+
+    try {
+      const released = await schemeEngine.releaseOrderContributions(req.dbConnection, {
+        dealerId: expiredOrder.dealer,
+        orderId: expiredOrder._id
+      });
+      if (released.released > 0) {
+        console.log(`🎁 Released ${released.released} scheme contribution(s) for expired order ${expiredOrder.orderNumber}`);
+      }
+    } catch (schemeError) {
+      console.error(`❌ Scheme contribution release failed for expired order ${expiredOrder.orderNumber}:`, schemeError.message);
     }
 
     try {

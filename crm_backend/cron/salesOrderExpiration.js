@@ -4,6 +4,7 @@ import { salesOrderSchema } from '../models/SalesOrder.js';
 import { stockMovementSchema } from '../models/Stock.js';
 import StockArrivalService from '../services/stockArrivalService.js';
 import StockMovementService from '../services/stockMovementService.js';
+import schemeEngine from '../services/schemeEngine.js';
 
 const LEASE_ID = 'sales-order-expiration';
 const LEASE_DURATION_MS = 5 * 60 * 1000;
@@ -165,7 +166,20 @@ export const runSalesOrderExpiration = async () => {
             },
             { new: true, runValidators: true }
           );
-          if (expiredOrder) companyExpiredCount++;
+          if (expiredOrder) {
+            companyExpiredCount++;
+            try {
+              const released = await schemeEngine.releaseOrderContributions(dbConnection, {
+                dealerId: expiredOrder.dealer,
+                orderId: expiredOrder._id
+              });
+              if (released.released > 0) {
+                console.log(`[SALES_ORDER_EXPIRY] Released ${released.released} scheme contribution(s) for ${expiredOrder.orderNumber}`);
+              }
+            } catch (schemeError) {
+              console.error(`[SALES_ORDER_EXPIRY] Scheme release failed for ${expiredOrder.orderNumber}:`, schemeError.message);
+            }
+          }
         } finally {
           if (orderLease) {
             try {

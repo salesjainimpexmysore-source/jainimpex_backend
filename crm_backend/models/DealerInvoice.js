@@ -284,6 +284,16 @@ const dealerInvoiceSchema = new mongoose.Schema({
     type: Number,
     default: 0
   },
+  schemeDiscountAmount: {
+    type: Number,
+    default: 0,
+    min: 0
+  },
+  schemeBonusPoints: {
+    type: Number,
+    default: 0,
+    min: 0
+  },
   totalIncrease: {
     type: Number,
     default: 0,
@@ -601,13 +611,13 @@ dealerInvoiceSchema.pre("save", function(next) {
         : item.unitPrice * (1 + (item.gst || 0) / 100);
       return sum + item.quantity * mrpPerUnit;
     }, 0);
-    this.totalDiscount = this.items.reduce((sum, item) => sum + (item.discountAmount || 0), 0);
+    this.totalDiscount = this.items.reduce((sum, item) => sum + (item.discountAmount || 0), 0) + Number(this.schemeDiscountAmount || 0);
     this.totalIncrease = this.items.reduce(
       (sum, item) => sum + (item.oneTimePriceIncreaseAmount || 0),
       0
     );
     this.totalGst = this.items.reduce((sum, item) => sum + (item.gstAmount || 0), 0);
-    this.totalPoints = this.items.reduce((sum, item) => sum + (item.pointsEarned || 0), 0);
+    this.totalPoints = this.items.reduce((sum, item) => sum + (item.pointsEarned || 0), 0) + Number(this.schemeBonusPoints || 0);
     
     // Calculate product total
     const productTotal = this.items.reduce((sum, item) => sum + (item.totalPrice || 0), 0);
@@ -636,8 +646,8 @@ dealerInvoiceSchema.pre("save", function(next) {
     this.serviceChargesTax = this.serviceCharges.reduce((sum, charge) => sum + (charge.taxAmount || 0), 0);
     this.serviceChargesTotal = this.serviceCharges.reduce((sum, charge) => sum + (charge.totalAmount || 0), 0);
     
-    // Grand total = products + service charges
-    this.totalAmount = productTotal + this.serviceChargesTotal;
+    // Grand total = products + service charges - auto-applied scheme discount
+    this.totalAmount = Math.max(0, productTotal + this.serviceChargesTotal - Number(this.schemeDiscountAmount || 0));
     
     next();
   } catch (error) {

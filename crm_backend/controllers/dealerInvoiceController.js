@@ -484,6 +484,20 @@ const canonicalizeInvoiceItems = async ({
     return liveActorContextPromise;
   };
 
+  const uniqueProductIds = [...new Set(
+    (items || [])
+      .map((item) => item?.product?._id || item?.product || item?.productId)
+      .filter(Boolean)
+      .map(String)
+  )];
+  const productDocs = uniqueProductIds.length > 0
+    ? await applySession(
+      Product.find({ _id: { $in: uniqueProductIds } })
+        .select('itemName productCode HSNCode brand category subcategory subcategory1 subcategory2 subcategory3 subcategory4 subcategory5 gst')
+    ).lean()
+    : [];
+  const productMap = new Map(productDocs.map((doc) => [String(doc._id), doc]));
+
   const canonicalizeItem = async (submittedItem, submittedIndex) => {
     const productId = submittedItem.product?._id || submittedItem.product || submittedItem.productId;
     const existingItem = findExistingInvoiceItem(existingItems, submittedItem, submittedIndex);
@@ -499,10 +513,7 @@ const canonicalizeInvoiceItems = async ({
       }
       if (existingItemIdentity) matchedExistingItemIdentities.add(existingItemIdentity);
     }
-    const product = await applySession(
-      Product.findById(productId)
-        .select('itemName productCode HSNCode brand category subcategory subcategory1 subcategory2 subcategory3 subcategory4 subcategory5 gst')
-    ).lean();
+    const product = productMap.get(String(productId));
     if (!product) {
       throw createDiscountPolicyError(
         `Product not found for invoice line ${submittedItem.productName || productId}`,
@@ -2494,6 +2505,210 @@ export const approveDealerInvoice = async (req, res) => {
     await invoice.save({ session });
     
     console.log(`✅ Invoice number generated: ${invoice.invoiceNumber}`);
+
+    // ---------------------------------------------------------------------
+    // SCHEME FREEZE — run inside the transaction BEFORE credit check,
+    // DealerLedger, and GL posting so any auto-applied scheme discount or
+    // bonus points are reflected in totalAmount/totalPoints across all three.
+    // ---------------------------------------------------------------------
+    const schemeOutcome = [];
+    try {
+      const schemeLines = (invoice.items || []).map((item) => ({
+        product: item.product,
+        productCode: item.productCode,
+        productName: item.productName,
+        brandName: item.brand,
+        categoryName: item.category,
+        subcategoryName: item.subcategory,
+        salesType: invoice.salesType || item.salesType || '',
+        quantity: item.quantity,
+        unitPrice: item.unitPrice,
+        amount: item.totalPrice,
+        isSchemeFreeItem: Boolean(item.isSchemeFreeItem),
+        schemeCode: item.schemeCode || ''
+      }));
+
+      const frozen = await schemeEngine.commitInvoiceAchievements(req.dbConnection, {
+        dealerId: invoice.dealer,
+        invoiceId: invoice._id,
+        documentNumber: invoice.invoiceNumber,
+        lines: schemeLines,
+        at: invoice.invoiceDate || new Date(),
+        session,
+        creditDays: invoice.creditDays ?? null,
+        salesOrderId: invoice.salesOrder || null,
+        schemeIds: appliedSchemeIdList(invoice.appliedSchemes),
+        freeItemResolver: schemeEngine.resolveFreeItemProduct
+      });
+
+      if (frozen.length > 0) {
+        console.log(`🎁 Scheme slabs frozen on invoice ${invoice.invoiceNumber}:`,
+          frozen.map((f) => `${f.schemeCode}#${f.slabSeq}(${f.rewardType})`).join(', '));
+      }
+
+      const { SchemeApplication, SchemeProgress } = getModels(req.dbConnection);
+      const progressRows = await SchemeProgress.find({
+        dealer: invoice.dealer,
+        scheme: { $in: frozen.map((f) => f.schemeId) }
+      }).session(session);
+
+      const dealerDoc = await Dealer.findById(invoice.dealer)
+        .select('name code routeId routeName regionId regionName')
+        .lean();
+
+      const salesOrderDoc = invoice.salesOrder
+        ? await SalesOrder.findById(invoice.salesOrder).select('orderNumber orderGroupId appliedSchemes').lean()
+        : null;
+
+      let schemeAdjustedInvoice = false;
+
+      for (const row of frozen) {
+        schemeOutcome.push({
+          schemeId: row.schemeId,
+          schemeCode: row.schemeCode,
+          schemeName: row.schemeName,
+          slabSeq: row.slabSeq,
+          slabLabel: row.slabLabel,
+          product: row.product || null,
+          ladderLabel: row.ladderLabel || '',
+          measuredValue: row.measuredValue,
+          rewardType: row.rewardType,
+          autoApplied: row.autoApplied,
+          reward: row.rewardSnapshot
+        });
+
+        if (row.rewardType === 'points' && row.autoApplied) {
+          const pts = Number(row.rewardSnapshot?.points || 0);
+          if (pts > 0) {
+            invoice.schemeBonusPoints = Number(invoice.schemeBonusPoints || 0) + pts;
+            schemeAdjustedInvoice = true;
+          }
+        }
+
+        if (row.rewardType === 'discount' && row.autoApplied) {
+          const disc = Number(row.rewardSnapshot?.amount || 0);
+          if (disc > 0) {
+            invoice.schemeDiscountAmount = Number(invoice.schemeDiscountAmount || 0) + disc;
+            schemeAdjustedInvoice = true;
+          }
+        }
+
+        const freeItemGivenOnOrder = (invoice.items || []).some(
+          (it) => it.isSchemeFreeItem && it.schemeCode === row.schemeCode
+        ) || (salesOrderDoc?.appliedSchemes || []).some(
+          (s) => (s.schemeCode === row.schemeCode || String(s.schemeId) === String(row.schemeId))
+            && s.freeItemAction === 'now'
+        );
+
+        if (row.autoApplied && row.rewardType !== 'freeItem') continue;
+
+        const already = await SchemeApplication.findOne({
+          invoice: invoice._id,
+          scheme: row.schemeId,
+          slabSeq: row.slabSeq,
+          product: row.product || null
+        }).session(session);
+        if (already) continue;
+
+        if (!row.allowRepeat) {
+          const alreadyIssued = await SchemeApplication.findOne({
+            scheme: row.schemeId,
+            dealer: invoice.dealer,
+            slabSeq: row.slabSeq,
+            product: row.product || null,
+            status: { $nin: ['Rejected', 'Revoked'] }
+          }).session(session);
+          if (alreadyIssued) continue;
+        }
+
+        const progressRow = progressRows.find(
+          (p) => String(p.scheme) === String(row.schemeId)
+        );
+
+        const snapshot = row.rewardSnapshot || {};
+        const freeItemInfo = row.entitlement?.freeItem || row.resolvedFreeItem || {};
+        const isFreeItemNow = row.rewardType === 'freeItem' && freeItemGivenOnOrder;
+
+        const application = new SchemeApplication({
+          scheme: row.schemeId,
+          schemeCode: row.schemeCode,
+          schemeName: row.schemeName,
+          dealer: invoice.dealer,
+          dealerName: invoice.dealerName || '',
+          dealerCode: invoice.dealerCode || '',
+          route: dealerDoc?.routeId || null,
+          routeName: dealerDoc?.routeName || '',
+          region: invoice.region || dealerDoc?.regionId || null,
+          regionName: invoice.regionName || dealerDoc?.regionName || '',
+          progress: progressRow?._id || null,
+          slabSeq: row.slabSeq,
+          slabLabel: row.slabLabel,
+          product: row.product || null,
+          ladderLabel: row.ladderLabel || '',
+          measuredValue: row.measuredValue,
+          basis: row.basis,
+          detectedReward: {
+            ...snapshot,
+            freeItemProduct: freeItemInfo.productId || null
+          },
+          rewardType: row.rewardType,
+          rewardPoints: Number(snapshot.points || 0),
+          rewardPercentage: Number(snapshot.percentage || 0),
+          rewardAmount: Number(snapshot.amount || 0),
+          rewardFreeItemQuantity: Number(snapshot.freeItemQuantity || 0),
+          rewardFreeItemRule: snapshot.freeItemRule || '',
+          rewardFreeItemProduct: freeItemInfo.productId || null,
+          rewardFreeItemProductName: freeItemInfo.productName || '',
+          rewardGiftName: snapshot.giftName || '',
+          rewardDescription: snapshot.description || '',
+          status: isFreeItemNow ? 'Given' : 'Pending',
+          givenQuantity: isFreeItemNow ? Number(snapshot.freeItemQuantity || 0) : 0,
+          remarks: isFreeItemNow ? 'Free item fulfilled directly on Sales Order / Invoice' : '',
+          sourceDocuments: [{
+            documentType: 'DealerInvoice',
+            documentId: invoice._id,
+            documentNumber: invoice.invoiceNumber,
+            amount: invoice.totalAmount,
+            occurredAt: invoice.invoiceDate || new Date()
+          }],
+          invoice: invoice._id,
+          invoiceNumber: invoice.invoiceNumber,
+          salesOrder: invoice.salesOrder || null,
+          orderGroupId: salesOrderDoc?.orderGroupId || null,
+          createdBy: req.user._id
+        });
+        application.editHistory.push({
+          action: isFreeItemNow ? 'processed' : 'created',
+          note: isFreeItemNow
+            ? `Free product delivered on order/invoice ${invoice.invoiceNumber}. Slab ${row.slabLabel || row.slabSeq}.`
+            : `Detected on invoice approval ${invoice.invoiceNumber}. Slab ${row.slabLabel || row.slabSeq}.`,
+          performedBy: req.user._id,
+          performedByName: req.user?.name || '',
+          performedAt: new Date()
+        });
+        await application.save({ session });
+
+        if (progressRow) {
+          const achievement = progressRow.achievements.find(
+            (a) => Number(a.slabSeq) === Number(row.slabSeq) && !a.revocationPending
+          );
+          if (achievement) {
+            achievement.redeemed = true;
+            achievement.redeemedAt = new Date();
+            achievement.application = application._id;
+            progressRow.markModified('achievements');
+            await progressRow.save({ session });
+          }
+        }
+      }
+
+      if (schemeAdjustedInvoice) {
+        await invoice.save({ session });
+      }
+    } catch (schemeError) {
+      console.error('Error freezing scheme achievements:', schemeError);
+      throw schemeError;
+    }
     
     // CRITICAL FIX: Remove/Reverse the sales order ledger entry to prevent double blocking
     if (invoice.salesOrder) {
@@ -2712,249 +2927,6 @@ export const approveDealerInvoice = async (req, res) => {
       session,
       throwOnError: true,
     });
-
-    // ---------------------------------------------------------------------
-    // SCHEME FREEZE — approval is the ONLY moment progress becomes a reward.
-    //
-    // For each slab the dealer has now qualified for:
-    //   - autoAtInvoice rewards (points / extra discount) are applied here and
-    //     written back onto the invoice lines so totals stay truthful;
-    //   - manual rewards (credit note, cashback, gift) are left pending and
-    //     surfaced in the Rewards module for the user to edit and process.
-    //
-    // Runs inside the same transaction: if anything below fails the whole
-    // approval rolls back, so an invoice can never be approved without its
-    // scheme consequences.
-    // ---------------------------------------------------------------------
-    const schemeOutcome = [];
-    try {
-      const schemeLines = (invoice.items || []).map((item) => ({
-        product: item.product,
-        productCode: item.productCode,
-        productName: item.productName,
-        brandName: item.brand,
-        categoryName: item.category,
-        subcategoryName: item.subcategory,
-        // The invoice's own sales type. The ledger block above derives a
-        // Regular/CD/Mixed value, but that `let` is scoped to its try block and is
-        // not visible here. Sales type is deliberately NOT a scheme dimension
-        // (lineMatchesScope ignores it), so the invoice value is enough.
-        salesType: invoice.salesType || item.salesType || '',
-        quantity: item.quantity,
-        unitPrice: item.unitPrice,
-        amount: item.totalPrice,
-        // A scheme-granted free item must not count as a purchase. The engine
-        // filters on this flag, so it has to survive this mapper.
-        isSchemeFreeItem: Boolean(item.isSchemeFreeItem),
-        schemeCode: item.schemeCode || ''
-      }));
-
-      const frozen = await schemeEngine.commitInvoiceAchievements(req.dbConnection, {
-        dealerId: invoice.dealer,
-        invoiceId: invoice._id,
-        documentNumber: invoice.invoiceNumber,
-        lines: schemeLines,
-        at: invoice.invoiceDate || new Date(),
-        session,
-        // Payment-terms dimension: schemes may target "immediate" vs "30 days credit".
-        creditDays: invoice.creditDays ?? null,
-        // The order this invoice came from. A cumulative scheme supersedes the
-        // order's contributions with the invoice's, so the same goods are not
-        // counted twice (order 3 pcs + invoice 3 pcs = 6).
-        salesOrderId: invoice.salesOrder || null,
-        // Opt-in gate inherited from the sales order. null/undefined = no gate
-        // (legacy). An array — even empty — freezes only those schemes.
-        schemeIds: appliedSchemeIdList(invoice.appliedSchemes),
-        freeItemResolver: schemeEngine.resolveFreeItemProduct
-      });
-
-      if (frozen.length > 0) {
-        console.log(`🎁 Scheme slabs frozen on invoice ${invoice.invoiceNumber}:`,
-          frozen.map((f) => `${f.schemeCode}#${f.slabSeq}(${f.rewardType})`).join(', '));
-      }
-
-      // Create the pending entitlements the Rewards module will present.
-      const { SchemeApplication, SchemeProgress } = getModels(req.dbConnection);
-      const progressRows = await SchemeProgress.find({
-        dealer: invoice.dealer,
-        scheme: { $in: frozen.map((f) => f.schemeId) }
-      }).session(session);
-
-      // Dealer is needed to stamp route/region on each entitlement.
-      const dealerDoc = await Dealer.findById(invoice.dealer)
-        .select('name code routeId routeName regionId regionName')
-        .lean();
-
-      // Sales order carries the split group so reports can trace one intent.
-      const salesOrderDoc = invoice.salesOrder
-        ? await SalesOrder.findById(invoice.salesOrder).select('orderNumber orderGroupId appliedSchemes').lean()
-        : null;
-
-      for (const row of frozen) {
-        schemeOutcome.push({
-          schemeId: row.schemeId,
-          schemeCode: row.schemeCode,
-          schemeName: row.schemeName,
-          slabSeq: row.slabSeq,
-          slabLabel: row.slabLabel,
-          product: row.product || null,
-          ladderLabel: row.ladderLabel || '',
-          measuredValue: row.measuredValue,
-          rewardType: row.rewardType,
-          autoApplied: row.autoApplied,
-          reward: row.rewardSnapshot
-        });
-
-        // Auto rewards are already handed over — no manual step needed. But the
-        // points amount still has to reach the invoice so the dealer sees it.
-        if (row.rewardType === 'points' && row.autoApplied) {
-          const pts = Number(row.rewardSnapshot?.points || 0);
-          if (pts > 0) {
-            invoice.totalPoints = Number(invoice.totalPoints || 0) + pts;
-          }
-        }
-
-        // Extra discount applied automatically at invoice
-        if (row.rewardType === 'discount' && row.autoApplied) {
-          const disc = Number(row.rewardSnapshot?.amount || 0);
-          if (disc > 0) {
-            invoice.totalDiscount = Number(invoice.totalDiscount || 0) + disc;
-            invoice.totalAmount = Math.max(0, Number(invoice.totalAmount || 0) - disc);
-            invoice.grandTotal = Math.max(0, Number(invoice.grandTotal || 0) - disc);
-          }
-        }
-
-        const freeItemGivenOnOrder = (invoice.items || []).some(
-          (it) => it.isSchemeFreeItem && it.schemeCode === row.schemeCode
-        ) || (salesOrderDoc?.appliedSchemes || []).some(
-          // The applied-scheme row carries `schemeId`, not `scheme` — reading the
-          // wrong key made this half of the test permanently false.
-          (s) => (s.schemeCode === row.schemeCode || String(s.schemeId) === String(row.schemeId))
-            && s.freeItemAction === 'now'
-        );
-
-        if (row.autoApplied && row.rewardType !== 'freeItem') continue;
-
-        // One pending entitlement per scheme+slab+PRODUCT per invoice. Guarded so a
-        // retried approval cannot create duplicates. The product is part of the key
-        // because two per-product ladders can legitimately sit at the same slabSeq.
-        const already = await SchemeApplication.findOne({
-          invoice: invoice._id,
-          scheme: row.schemeId,
-          slabSeq: row.slabSeq,
-          product: row.product || null
-        }).session(session);
-        if (already) continue;
-
-        // A ONE-TIME offer must not mint a second reward for the same dealer.
-        //
-        // The achievement is a single row per ladder (upgraded in place), but
-        // entitlements are created per invoice — so a dealer whose next invoice
-        // lands on the same slab would otherwise be handed the reward again.
-        // `allowRepeat: false` means "one achievement per dealer".
-        if (!row.allowRepeat) {
-          const alreadyIssued = await SchemeApplication.findOne({
-            scheme: row.schemeId,
-            dealer: invoice.dealer,
-            slabSeq: row.slabSeq,
-            product: row.product || null,
-            status: { $nin: ['Rejected', 'Revoked'] }
-          }).session(session);
-          if (alreadyIssued) continue;
-        }
-
-        const progressRow = progressRows.find(
-          (p) => String(p.scheme) === String(row.schemeId)
-        );
-
-        const snapshot = row.rewardSnapshot || {};
-        const freeItemInfo = row.entitlement?.freeItem || row.resolvedFreeItem || {};
-        const isFreeItemNow = row.rewardType === 'freeItem' && freeItemGivenOnOrder;
-
-        const application = new SchemeApplication({
-          scheme: row.schemeId,
-          schemeCode: row.schemeCode,
-          schemeName: row.schemeName,
-          dealer: invoice.dealer,
-          dealerName: invoice.dealerName || '',
-          dealerCode: invoice.dealerCode || '',
-          // Denormalised so the register can filter/search by route without a join.
-          route: dealerDoc?.routeId || null,
-          routeName: dealerDoc?.routeName || '',
-          region: invoice.region || dealerDoc?.regionId || null,
-          regionName: invoice.regionName || dealerDoc?.regionName || '',
-          progress: progressRow?._id || null,
-          slabSeq: row.slabSeq,
-          slabLabel: row.slabLabel,
-          product: row.product || null,
-          ladderLabel: row.ladderLabel || '',
-          measuredValue: row.measuredValue,
-          basis: row.basis,
-          detectedReward: {
-            ...snapshot,
-            freeItemProduct: freeItemInfo.productId || null
-          },
-          rewardType: row.rewardType,
-          rewardPoints: Number(snapshot.points || 0),
-          rewardPercentage: Number(snapshot.percentage || 0),
-          rewardAmount: Number(snapshot.amount || 0),
-          rewardFreeItemQuantity: Number(snapshot.freeItemQuantity || 0),
-          rewardFreeItemRule: snapshot.freeItemRule || '',
-          rewardFreeItemProduct: freeItemInfo.productId || null,
-          rewardFreeItemProductName: freeItemInfo.productName || '',
-          rewardGiftName: snapshot.giftName || '',
-          rewardDescription: snapshot.description || '',
-          status: isFreeItemNow ? 'Given' : 'Pending',
-          givenQuantity: isFreeItemNow ? Number(snapshot.freeItemQuantity || 0) : 0,
-          remarks: isFreeItemNow ? 'Free item fulfilled directly on Sales Order / Invoice' : '',
-          sourceDocuments: [{
-            documentType: 'DealerInvoice',
-            documentId: invoice._id,
-            documentNumber: invoice.invoiceNumber,
-            amount: invoice.totalAmount,
-            occurredAt: invoice.invoiceDate || new Date()
-          }],
-          invoice: invoice._id,
-          invoiceNumber: invoice.invoiceNumber,
-          salesOrder: invoice.salesOrder || null,
-          orderGroupId: salesOrderDoc?.orderGroupId || null,
-          createdBy: req.user._id
-        });
-        application.editHistory.push({
-          action: isFreeItemNow ? 'processed' : 'created',
-          note: isFreeItemNow
-            ? `Free product delivered on order/invoice ${invoice.invoiceNumber}. Slab ${row.slabLabel || row.slabSeq}.`
-            : `Detected on invoice approval ${invoice.invoiceNumber}. Slab ${row.slabLabel || row.slabSeq}.`,
-          performedBy: req.user._id,
-          performedByName: req.user?.name || '',
-          performedAt: new Date()
-        });
-        await application.save({ session });
-
-        // Mark the achievement as converted so the register's pending filter
-        // shows only what is still owed.
-        if (progressRow) {
-          const achievement = progressRow.achievements.find(
-            (a) => Number(a.slabSeq) === Number(row.slabSeq) && !a.revocationPending
-          );
-          if (achievement) {
-            achievement.redeemed = true;
-            achievement.redeemedAt = new Date();
-            achievement.application = application._id;
-            progressRow.markModified('achievements');
-            await progressRow.save({ session });
-          }
-        }
-      }
-
-      if (invoice.totalPoints) {
-        invoice.markModified('totalPoints');
-        await invoice.save({ session });
-      }
-    } catch (schemeError) {
-      console.error('Error freezing scheme achievements:', schemeError);
-      throw schemeError; // Approval and its scheme consequences are atomic
-    }
 
     // NOW create notifications
     try {
